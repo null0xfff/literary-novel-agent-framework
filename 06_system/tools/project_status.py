@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -73,24 +72,7 @@ def count_cjk_words(path: Path) -> int:
 
 
 def get_gate_status(scene_code: str) -> str:
-    gpath = _common.REVIEWS / f"{scene_code}_gate.json"
-    if not gpath.exists():
-        return "-"
-    try:
-        data = json.loads(gpath.read_text(encoding="utf-8"))
-    except Exception:
-        return "ERR"
-    dpath = _common.DRAFTS / f"{scene_code}.md"
-    if not dpath.exists() or data.get("draft_sha") != _common.draft_sha256(dpath):
-        return "STALE"
-    res = int(data.get("result", 1))
-    if res == 1:
-        return "HARD"
-    if res == 2:
-        return "REVIEW"
-    if data.get("waivers"):
-        return "WAIVED"
-    return "PASS"
+    return _common.gate_status(scene_code)
 
 
 def sync_roster() -> int:
@@ -241,6 +223,11 @@ def run_doctor() -> int:
                 issues.append(f"[场景卡缺字段] 01_outline/scenes/{sc}.md 缺少必填字段：{', '.join(missing_keys)}")
             if meta.get("scene") and meta["scene"].upper() != sc.upper():
                 issues.append(f"[场景卡编号不匹配] {sc}.md frontmatter scene={meta['scene']}")
+            raw_intensity = meta.get("intensity", "")
+            if raw_intensity and not re.fullmatch(r"\s*[0-3]\s*", raw_intensity):
+                issues.append(
+                    f"[场景卡字段格式] {sc}.md intensity=`{raw_intensity}` 应为 0–3 的纯整数（说明文字请写进正文）"
+                )
             lid = meta.get("line", "")
             if lid and valid_lines and lid not in valid_lines:
                 issues.append(f"[未知叙事线] {sc}.md line=`{lid}` 不在 project_config.json 的 lines 中")
@@ -264,7 +251,7 @@ def run_doctor() -> int:
                 gs = get_gate_status(sc)
                 if gs not in {"PASS", "WAIVED"}:
                     issues.append(f"[完成态门禁异常] {sc} 标记 done，但门禁状态为 `{gs}`（需 PASS 或 WAIVED）")
-                intensity = int(meta.get("intensity", "0") or "0")
+                intensity = _common.parse_intensity(meta.get("intensity")) or 0
                 if intensity >= 2 and lead_enabled and not (_common.REVIEWS / f"{sc}_lead.md").exists():
                     issues.append(f"[重场缺主编审录] {sc} intensity={intensity} 且标记 done，但 05_reviews/{sc}_lead.md 缺失")
 

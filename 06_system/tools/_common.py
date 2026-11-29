@@ -195,6 +195,44 @@ def draft_sha256(path: Path) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def parse_intensity(value: str | None) -> int | None:
+    """解析场景卡 intensity：取开头的整数（容忍“2（冲突）”这类写法）；无法解析时返回 None。"""
+    m = re.match(r"^\s*(\d+)", value or "")
+    return int(m.group(1)) if m else None
+
+
+def load_gate(scene_code: str) -> dict[str, Any] | None:
+    gpath = REVIEWS / f"{scene_code}_gate.json"
+    if not gpath.exists():
+        return None
+    try:
+        data = json.loads(gpath.read_text(encoding="utf-8"))
+    except Exception:
+        return {"_error": True}
+    return data if isinstance(data, dict) else {"_error": True}
+
+
+def gate_status(scene_code: str) -> str:
+    """返回门禁状态：`-`（未运行）/ `ERR` / `STALE` / `HARD` / `REVIEW` / `WAIVED` / `PASS`。"""
+    data = load_gate(scene_code)
+    if data is None:
+        return "-"
+    if data.get("_error"):
+        return "ERR"
+    dpath = DRAFTS / f"{scene_code}.md"
+    if not dpath.exists() or data.get("draft_sha") != draft_sha256(dpath):
+        return "STALE"
+    try:
+        res = int(data.get("result", 1))
+    except (TypeError, ValueError):
+        return "ERR"
+    if res == 1:
+        return "HARD"
+    if res == 2:
+        return "REVIEW"
+    return "WAIVED" if data.get("waivers") else "PASS"
+
+
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = copy.deepcopy(base)
     for k, v in override.items():
@@ -407,25 +445,49 @@ def filter_scene_tables(
     return "\n".join(out)
 
 
+_LIST_ITEM_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.、)])\s")
+
+
+def _indent_width(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
 def drop_isolated_sections(text: str, marker: str = ISOLATE_MARK) -> str:
-    """删除标题中带有隔离标记（默认 `写前隔离`）的章节及其所有子章节。"""
+    """
+    剔除带隔离标记（默认 `写前隔离`）的内容，表格除外（表格的隔离列由 filter_scene_tables 处理）：
+    1. 整节隔离：标题含标记时，删除该标题及其所有子章节；
+    2. 行级隔离：普通段落行或列表项含标记时删除该行；列表项连同其缩进续行一并删除。
+    """
     out: list[str] = []
     skip_level: int | None = None
+    item_indent: int | None = None  # 正在跳过的隔离列表项的缩进
     in_fence = False
     for line in text.splitlines():
         if re.match(r"^\s*```", line):
             in_fence = not in_fence
+            item_indent = None
             if skip_level is None:
                 out.append(line)
             continue
         if not in_fence:
             m = re.match(r"^(#{1,6})\s", line)
             if m:
+                item_indent = None
                 lvl = len(m.group(1))
                 if skip_level is not None and lvl <= skip_level:
                     skip_level = None
                 if skip_level is None and marker in line:
                     skip_level = lvl
+                    continue
+            elif skip_level is None:
+                if item_indent is not None:
+                    if line.strip() and _indent_width(line) > item_indent:
+                        continue  # 隔离列表项的缩进续行
+                    item_indent = None
+                if marker in line and not line.lstrip().startswith("|"):
+                    lm = _LIST_ITEM_RE.match(line)
+                    if lm:
+                        item_indent = len(lm.group(1))
                     continue
         if skip_level is None:
             out.append(line)

@@ -170,6 +170,41 @@ def export_txt(cfg: dict, chapters: list[dict], out_txt: Path) -> None:
 
 
 def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
+    """整书单文件 HTML（未检测到浏览器时供用户手动另存为 PDF）。"""
+    sections, css = build_html_sections(cfg, chapters)
+    return html_document(sections["front"] + sections["body"] + sections["back"], css)
+
+
+def html_document(blocks: list[str], css: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+{css}
+</style>
+</head>
+<body>
+{"".join(blocks)}
+</body>
+</html>"""
+
+
+def _norm_page_text(txt: str) -> str:
+    return re.sub(r"\s+", "", txt)
+
+
+def part_page_signatures(cfg: dict) -> set[str]:
+    """分部页的全部可见文字（去空白），用于在正文段里识别并跳过分部页。"""
+    sigs: set[str] = set()
+    for pt in cfg.get("parts", []):
+        if pt.get("has_part_page"):
+            sigs.add(_norm_page_text(f"{pt.get('part_num', '')}{pt.get('title', '')}{pt.get('range_label', '')}"))
+    return sigs
+
+
+def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list[str]], str]:
+    """返回 ({"front": 封面/扉页/版权/目录, "body": 分部页与正文, "back": 封底}, css)。"""
     pal = cfg.get("cover_palette", {})
     sky_top = pal.get("sky_top", "#85A7BC")
     sky_mid = pal.get("sky_mid", "#B0C9D9")
@@ -196,7 +231,7 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
             )
         toc_items.append(f'<li class="toc-ch">{html.escape(ch["label"])}</li>')
 
-    blocks: list[str] = [
+    front: list[str] = [
         # 1. 封面
         f"""
         <section class="page cover">
@@ -237,13 +272,14 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
         """,
     ]
 
+    body: list[str] = []
     seen_parts: set[str] = set()
     for ch in chapters:
         pm = ch["part_meta"]
         if pm and pm.get("has_part_page") and pm["key"] not in seen_parts:
             seen_parts.add(pm["key"])
             accent = html.escape(pm.get("accent", "#6D899C"))
-            blocks.append(
+            body.append(
                 f"""
                 <section class="page part-page" style="border-left: 6px solid {accent};">
                   <div class="part-num">{html.escape(pm.get('part_num', ''))}</div>
@@ -257,7 +293,7 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
             for b in re.split(r"\r?\n\s*\r?\n", ch["body"])
             if b.strip()
         )
-        blocks.append(
+        body.append(
             f"""
             <article class="chapter">
               <h2>{html.escape(ch['label'])}</h2>
@@ -267,7 +303,7 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
         )
 
     # 封底页（使用 dark_top / dark_bottom / accent_glow）
-    blocks.append(
+    back: list[str] = [
         f"""
         <section class="page back-cover">
           <div class="back-inner">
@@ -276,15 +312,13 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
           </div>
         </section>
         """
-    )
+    ]
 
-    return f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<style>
+    # 封面与封底用 border-box 并把高度压在 A5 可印区（210mm - 上下页边距 44mm = 166mm）以内，避免溢出成空白页
+    css = f"""
   @page {{ size: 148mm 210mm; margin: 22mm 18mm 22mm 18mm; }}
   body {{
+    margin: 0;
     font-family: "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, serif;
     color: #1F2328;
     font-size: 10.2pt;
@@ -293,7 +327,8 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
   }}
   .page {{ page-break-after: always; }}
   .page.cover {{
-    height: 164mm;
+    box-sizing: border-box;
+    height: 165mm;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -333,7 +368,8 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
   .page.back-cover {{
     page-break-before: always;
     page-break-after: auto;
-    height: 164mm;
+    box-sizing: border-box;
+    height: 165mm;
     display: flex;
     align-items: flex-end;
     justify-content: center;
@@ -344,20 +380,12 @@ def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
   }}
   .back-title {{ font-size: 13pt; letter-spacing: 0.18em; }}
   .back-sub {{ font-size: 8.5pt; opacity: 0.75; margin-top: 6pt; }}
-</style>
-</head>
-<body>
-{"".join(blocks)}
-</body>
-</html>"""
+"""
+    return {"front": front, "body": body, "back": back}, css
 
 
-def stamp_running_headers(pdf_path: Path, title: str, part_titles: set[str]) -> bool:
-    try:
-        import pymupdf as fitz  # type: ignore
-    except ImportError:
-        return False
-
+def stamp_body_pages(fitz, body_doc, title: str, part_sigs: set[str]) -> int:
+    """只对正文段 PDF 盖天头书名与页码：跳过分部页和没有任何文字的空白页。返回盖章页数。"""
     font_path = find_cjk_header_font()
     has_non_ascii = any(ord(ch) > 127 for ch in title)
     if not font_path and has_non_ascii:
@@ -365,21 +393,11 @@ def stamp_running_headers(pdf_path: Path, title: str, part_titles: set[str]) -> 
             "警告：未检测到可用中文字体（Dengl/NotoSansSC/NotoSerifSC/PingFang），为防止中文书名渲染为方框，仅叠加页码并跳过天头书名。",
             file=sys.stderr,
         )
-
-    doc = fitz.open(str(pdf_path))
-    total_pages = len(doc)
     body_page_num = 0
-    # 前 4 页为封面、扉页、版权页、目录页（目录可能超过 1 页），最后一页为封底
-    for i, page in enumerate(doc):
-        if i < 4 or i == total_pages - 1:
+    for page in body_doc:
+        txt = _norm_page_text(page.get_text("text"))
+        if not txt or txt in part_sigs:
             continue
-        txt = page.get_text("text").strip()
-        # 跳过超长目录续页或分部隔页
-        if txt.startswith("目") and "录" in txt[:10]:
-            continue
-        if len(txt) < 80 and any(pt and pt in txt for pt in part_titles):
-            continue
-
         body_page_num += 1
         w, h = page.rect.width, page.rect.height
         kwargs = {"fontsize": 7.5, "color": (0.45, 0.48, 0.52)}
@@ -389,12 +407,54 @@ def stamp_running_headers(pdf_path: Path, title: str, part_titles: set[str]) -> 
         if font_path or not has_non_ascii:
             page.insert_text((51, 38), title, **kwargs)
         page.insert_text((w - 64, h - 28), str(body_page_num), fontsize=7.5, color=(0.45, 0.48, 0.52))
+    return body_page_num
 
-    tmp = pdf_path.with_suffix(".stamped.pdf")
-    doc.save(str(tmp), deflate=True)
-    doc.close()
-    tmp.replace(pdf_path)
-    return True
+
+def render_pdf(browser: str, html_path: Path, pdf_path: Path) -> tuple[bool, str]:
+    cmd = [
+        browser,
+        "--headless",
+        "--disable-gpu",
+        "--no-pdf-header-footer",
+        f"--print-to-pdf={pdf_path}",
+        str(html_path.resolve().as_uri()),
+    ]
+    # 浏览器输出编码与系统区域设置无关，统一按 UTF-8 宽松解码，避免中文 Windows 上 GBK 解码报错
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return res.returncode == 0 and pdf_path.exists(), (res.stderr or "").strip()
+
+
+def export_pdf_segmented(
+    fitz, browser: str, cfg: dict, chapters: list[dict], out_dir: Path, out_pdf: Path
+) -> tuple[bool, str, int]:
+    """分三段渲染（前页 / 正文 / 封底），只给正文段盖章后合并，避免靠页序猜测哪些页是前页。"""
+    sections, css = build_html_sections(cfg, chapters)
+    tmp_dir = out_dir / ".export_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    seg_pdfs: dict[str, Path] = {}
+    try:
+        for key in ("front", "body", "back"):
+            seg_html = tmp_dir / f"{key}.html"
+            seg_html.write_text(html_document(sections[key], css), encoding="utf-8")
+            seg_pdf = tmp_dir / f"{key}.pdf"
+            ok, err = render_pdf(browser, seg_html, seg_pdf)
+            if not ok:
+                return False, err, 0
+            seg_pdfs[key] = seg_pdf
+
+        merged = fitz.open()
+        stamped = 0
+        for key in ("front", "body", "back"):
+            seg_doc = fitz.open(str(seg_pdfs[key]))
+            if key == "body":
+                stamped = stamp_body_pages(fitz, seg_doc, cfg.get("title", ""), part_page_signatures(cfg))
+            merged.insert_pdf(seg_doc)
+            seg_doc.close()
+        merged.save(str(out_pdf), deflate=True)
+        merged.close()
+        return True, "", stamped
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main() -> int:
@@ -433,25 +493,24 @@ def main() -> int:
         return 0
 
     out_pdf = out_dir / f"{safe_title}_阅读打样A5版.pdf"
-    cmd = [
-        browser,
-        "--headless",
-        "--disable-gpu",
-        "--no-pdf-header-footer",
-        f"--print-to-pdf={out_pdf}",
-        str(out_html.resolve().as_uri()),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0 or not out_pdf.exists():
-        print(f"PDF 渲染未成功：{res.stderr}", file=sys.stderr)
-        return 1
+    try:
+        import pymupdf as fitz  # type: ignore
+    except ImportError:
+        fitz = None
 
-    part_titles = {str(pt.get("title", "")).strip() for pt in cfg.get("parts", []) if pt.get("title")}
-    stamped = stamp_running_headers(out_pdf, cfg.get("title", safe_title), part_titles)
-    print(
-        f"已生成 A5 阅读/打样级 PDF：{out_pdf}"
-        + ("（正文页已叠加天头书名与页码，已跳过封面/前页/分部页/封底）" if stamped else "（未安装 pymupdf，跳过二次页眉叠加）")
-    )
+    if fitz is None:
+        ok, err = render_pdf(browser, out_html, out_pdf)
+        if not ok:
+            print(f"PDF 渲染未成功：{err}", file=sys.stderr)
+            return 1
+        print(f"已生成 A5 阅读/打样级 PDF：{out_pdf}（未安装 pymupdf，跳过页眉页码叠加）")
+        return 0
+
+    ok, err, stamped = export_pdf_segmented(fitz, browser, cfg, chapters, out_dir, out_pdf)
+    if not ok:
+        print(f"PDF 渲染未成功：{err}", file=sys.stderr)
+        return 1
+    print(f"已生成 A5 阅读/打样级 PDF：{out_pdf}（正文 {stamped} 页已叠加天头书名与页码；封面、前页、分部页与封底不盖章）")
     return 0
 
 

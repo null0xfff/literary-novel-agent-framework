@@ -24,14 +24,14 @@ python 06_system/tools/next_step.py
 # 或显式查看某场：python 06_system/tools/next_step.py S03 [--rereview]
 ```
 
-`next_step.py` 会根据磁盘文件状态自动推导当前所处阶段，输出待执行命令并将替换完整的提示词写入 `07_packets/{SCENE}_*_prompt.md`：
+`next_step.py` 会根据磁盘文件状态自动推导当前所处阶段，输出待执行命令并将替换完整的提示词写入 `07_packets/{SCENE}_*_prompt.md`。**由你读取这些提示词文件，把内容原文作为任务交给对应子代理**；子代理自身只读取任务里点名的上下文包与审稿单，不需要也不应去读提示词文件：
 
-1. **组装写作包与盲写（`write`）**：运行 `python 06_system/tools/build_packet.py {SCENE} --mode write`，派发 `novel-writer` 读取 `07_packets/{SCENE}_write_prompt.md`。
+1. **组装写作包与盲写（`write`）**：运行 `python 06_system/tools/build_packet.py {SCENE} --mode write`，把 `07_packets/{SCENE}_write_prompt.md` 的内容作为任务交给 `novel-writer`。
 2. **机械查重与四维盲审（`review_r1`）**：
    - 运行 `python 06_system/tools/check_copy.py 03_drafts/{SCENE}.md`（退出码：`0` 无重合 / `1` 有重合 / `3` 找不到文件）；
    - 运行 `python 06_system/tools/build_packet.py {SCENE} --mode review`；
-   - 并行派发 4 个隔离 `novel-reviewer` 分别读取 `07_packets/{SCENE}_r1_{continuity,style,aiflavor,lens}_prompt.md`。
-3. **脚本快照与合并修订（`revise_r1`）**：若审稿存在 `REVISE`，先运行 `python 06_system/tools/snapshot.py {SCENE} --kind revision --round 1` 留存 `.r1.md` 备份，再派发 `novel-reviser` 读取 `07_packets/{SCENE}_revise_r1_prompt.md`。如需第 2 轮复审，执行 `next_step.py {SCENE} --rereview`（最多两轮）。
+   - 并行派发 4 个隔离 `novel-reviewer`，任务内容分别取自 `07_packets/{SCENE}_r1_{continuity,style,aiflavor,lens}_prompt.md`。
+3. **脚本快照与合并修订（`revise_r1`）**：若审稿存在 `REVISE`，先运行 `python 06_system/tools/snapshot.py {SCENE} --kind revision --round 1` 留存 `.r1.md` 备份，再把 `07_packets/{SCENE}_revise_r1_prompt.md` 的内容作为任务交给 `novel-reviser`（若备份已存在而草稿与备份完全相同，`next_step.py` 会判定修订尚未落笔，继续停在本步）。如需第 2 轮复审，执行 `next_step.py {SCENE} --rereview`（最多两轮）。
 4. **可审计硬门禁验收（`gate`）**：
    ```bash
    python 06_system/tools/audit_corpus.py --gate {SCENE}
@@ -43,7 +43,7 @@ python 06_system/tools/next_step.py
    - `3`：用法错误或找不到指定草稿文件。
    - 若草稿在门禁之后再次被改动，原豁免自动失效（`project_status.py` 显示 `STALE`），必须重跑 `--gate`。
 5. **主编力度把关（`lead_review`）**：仅当 `intensity >= 2` 且 `features.intensity_lead_gate` 为 `true` 时触发；由你亲自对照 `06_system/lead_review_checklist.md` 通读定稿并记录在 `05_reviews/{SCENE}_lead.md`（若微调了正文需重跑 `--gate`）。
-6. **场后收尾与状态同步（`finalize`）**：派发 `novel-finalizer` 读取 `07_packets/{SCENE}_finalize_prompt.md`；完成后可运行 `python 06_system/tools/project_status.py --sync-roster` 与 `--doctor` 核验全局一致性。
+6. **场后收尾与状态同步（`finalize`）**：把 `07_packets/{SCENE}_finalize_prompt.md` 的内容作为任务交给 `novel-finalizer`；完成后可运行 `python 06_system/tools/project_status.py --sync-roster` 与 `--doctor` 核验全局一致性。
 
 ---
 
@@ -57,3 +57,4 @@ python 06_system/tools/next_step.py
   1. 动笔前先运行 `python 06_system/tools/snapshot.py {SCENE} --kind human`（生成 `.pre_human.md`，绝不与 AI 的 `.r1.md` 混淆）；
   2. 改完后运行 `python 06_system/tools/reconcile_canon.py --diff-human {SCENE}` 生成子句与句内级差异报告 `05_reviews/{SCENE}_human_diff.md`，整理进 `00_bible/author_editing_profile.md`；
   3. 若希望将这篇人工批改稿确立为本线最新文风锚点，在场景卡 frontmatter 中将 `voice_anchor` 改为 `true`。
+  4. 改动的是已完成（`done`）场次时，再运行一次 `python 06_system/tools/next_step.py`：它会发现门禁记录已过期，提示重跑 `--gate`；若改动涉及道具、时间、在场人物或伏笔等事实，门禁通过后再派发一次收尾者更新摘要与账本。

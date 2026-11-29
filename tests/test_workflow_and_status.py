@@ -56,8 +56,17 @@ class TestWorkflowStatusAndExport(unittest.TestCase):
             self.assertEqual(st3.returncode, 0, st3.stderr)
             self.assertIn("revise_r1", st3.stdout)
 
-            # 5. snapshot.py 备份后 -> gate
+            # 5. snapshot.py 备份后、修订者尚未改稿 -> 仍停在 revise_r1，不得跳到 gate
             self.assertEqual(run_tool(proj, "snapshot.py", ["S02", "--kind", "revision", "--round", "1"]).returncode, 0)
+            st_pending = run_tool(proj, "next_step.py", ["S02"])
+            self.assertEqual(st_pending.returncode, 0, st_pending.stderr)
+            self.assertIn("revise_r1", st_pending.stdout)
+            self.assertIn("修订尚未落笔", st_pending.stdout)
+
+            # 5b. 模拟修订者改稿（草稿与 .r1.md 不再相同）-> gate
+            (proj / "03_drafts/S02.md").write_text(
+                "雨像细针一样斜着落下来。\n\n他停下脚步，望着门口那块湿掉的地垫。", encoding="utf-8"
+            )
             st4 = run_tool(proj, "next_step.py", ["S02"])
             self.assertEqual(st4.returncode, 0, st4.stderr)
             self.assertIn("gate", st4.stdout)

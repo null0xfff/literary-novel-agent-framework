@@ -10,7 +10,7 @@
 | **RecurrentGPT** | GPL-3.0 | 长短程记忆分离、滚动摘要供后续生成 | `02_state/ledger.md` 热/冷分层账本 + `04_summaries/` |
 | **inkos / AI_NovelGenerator** | AGPL-3.0 | 写作前置状态审计与节奏统计门禁思路 | 全标准库原创实现 `audit_corpus.py` 语料指标与门禁状态机 |
 | **webnovel-writer / shakeink-desktop / harnessNovel** | GPL-3.0 | 道具状态追踪、设定变更影响波及评估 | 原创实现 `02_state/change_requests.md` 与 `reconcile_canon.py` |
-| **oh-story-claudecode / plotrail / show-me-the-story / ainovel-cli** | MIT / Apache-2.0 | 上下文按需切片与三明治约束重申 | `build_packet.py` 渐进式人物曝光 + 校准双锚点 |
+| **oh-story-claudecode / plotrail / show-me-the-story / ainovel-cli** | MIT / Apache-2.0 | 上下文按需切片与三明治约束重申 | `build_packet.py` 渐进式人物曝光 + 校准文风锚点与前场衔接尾段 |
 | **RobMitt/grill-me-skill** | No License (All Rights Reserved) | 先通过结构化追问逼出隐含设定，再落笔生成 | 完全重构并原创设计为面向小说创作的 5 轮 MVC 漏斗访谈 `00a_conception_grill.md` 与 `sparks_inbox.md` |
 
 ## 二次分发提醒
