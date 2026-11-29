@@ -15,11 +15,12 @@
   python 06_system/tools/audit_corpus.py --gate S01           # 门禁验收并落盘 gate.json
   python 06_system/tools/audit_corpus.py --gate S01 --ack closing_repeat:"有意对比前场"
 
-退出码（门禁与单场模式）:
+退出码（门禁模式 --gate）:
   0 - PASS 或 WAIVED（已合法豁免）
   1 - HARD_FAIL（硬错误，不可豁免）
   2 - REVIEW_REQUIRED（存在未豁免的需审核项）
   3 - 用法错误或找不到指定草稿文件
+单场模式（`audit_corpus.py S01`）只检查硬错误：0 无硬错误 / 1 有硬错误 / 3 找不到草稿。
 """
 from __future__ import annotations
 
@@ -40,6 +41,16 @@ import check_copy  # noqa: E402
 
 SENT_RE = re.compile(r"[^。！？…\r\n]+(?:[。！？…]+[”’」』]?)?")
 TAG_RE = re.compile(r"^[\u4e00-\u9fff]{1,4}(?:说|问|道|答|喊|笑)了?(?:一声|一句)?[。！？]?$")
+CLOSE_QUOTES = ("”", "」", "』", "’")
+KNOWN_REVIEW_RULES = (
+    "sent_len_drift",
+    "low_short_sent",
+    "closing_repeat",
+    "simile_drought",
+    "phrase_fatigue",
+    "opening_stereotype",
+    "copy_overlap",
+)
 
 
 def strip_body(raw: str) -> str:
@@ -74,11 +85,22 @@ def classify_closing(
 ) -> str:
     """只看最后 scope_sentences 句（默认 1 句），遇到对话尾标回退一句，支持对白收尾与 exclude 排除。"""
     clean = strip_body(text)
-    sents = [s.strip() for s in SENT_RE.findall(clean) if s.strip()]
+    # 逐行切句并记录所在行号，用于判断尾标与引号句是否在同一段
+    tagged: list[tuple[str, int]] = []
+    for line_no, line in enumerate(clean.splitlines()):
+        tagged.extend((s.strip(), line_no) for s in SENT_RE.findall(line) if s.strip())
+    sents = [s for s, _ in tagged]
     if not sents:
         return "其他"
     end_idx = len(sents) - 1
-    if TAG_RE.match(sents[end_idx]) and end_idx > 0:
+    # 只有同一段里紧跟在闭引号之后时，才把“他说。”这类短句当作对白尾标；
+    # “他不知道。”“她笑了。”或另起一段的短句仍按叙述句分类
+    if (
+        end_idx > 0
+        and TAG_RE.match(sents[end_idx])
+        and sents[end_idx - 1].endswith(CLOSE_QUOTES)
+        and tagged[end_idx - 1][1] == tagged[end_idx][1]
+    ):
         end_idx -= 1
     last = sents[end_idx]
     if last.startswith(("“", "「")) or last.endswith(("”", "」")):
@@ -478,14 +500,24 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
         except Exception:
             pass
 
-    for a in ack_args:
-        if ":" in a:
-            k, reason = a.split(":", 1)
-            k, reason = k.strip(), reason.strip()
-            if k and reason:
-                active_waivers[k] = {"reason": reason, "draft_sha": current_sha, "at": now_iso}
-
     triggered_keys = {rk for rk, _ in reviews}
+    ack_warnings: list[str] = []
+    for a in ack_args:
+        k, sep, reason = a.partition(":")
+        k, reason = k.strip(), reason.strip()
+        if not sep or not k or not reason:
+            ack_warnings.append(f"`--ack {a}` 格式应为 rule:理由，且理由不能为空，已忽略")
+            continue
+        if k not in KNOWN_REVIEW_RULES:
+            ack_warnings.append(
+                f"`{k}` 不是可豁免的规则名（可选：{', '.join(KNOWN_REVIEW_RULES)}），已忽略；请检查拼写"
+            )
+            continue
+        if k not in triggered_keys:
+            ack_warnings.append(f"`{k}` 本次未触发，无需豁免，已忽略")
+            continue
+        active_waivers[k] = {"reason": reason, "draft_sha": current_sha, "at": now_iso}
+
     # 清理本次未触发的规则豁免
     active_waivers = {k: v for k, v in active_waivers.items() if k in triggered_keys}
 
@@ -523,6 +555,10 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
         f"指标：句长均值 {metrics['avg_sent_len']} | 短句 {metrics['short_sent_pct']}% | "
         f"比喻候选 {metrics['similes']} | 结尾分类 `{metrics['closing_bucket']}`"
     )
+    if ack_warnings:
+        print("\n[--ack 警告]")
+        for w in ack_warnings:
+            print(f"  - {w}")
     if hard_errs:
         print("\n[HARD_FAIL — 必须修补，不可豁免]")
         for rid, msg in hard_errs:
@@ -557,6 +593,7 @@ def run_overview(target_scene: str | None, extra_tags: list[str]) -> int:
         print(json.dumps(m, ensure_ascii=False, indent=2))
         if hard:
             print("硬错误：", hard)
+            return 1
         return 0
 
     if not drafts:

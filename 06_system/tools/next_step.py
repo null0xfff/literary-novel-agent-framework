@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -99,6 +98,19 @@ def _parse_round_reviews(scene: str, round_num: int) -> tuple[list[str], dict[st
     return missing, verdicts, malformed
 
 
+REOPEN_GATE_STATES = {"STALE", "HARD", "REVIEW", "ERR"}
+
+
+def _needs_attention(scene: str, meta: dict[str, str]) -> bool:
+    """未完成的场次，或已完成但门禁记录过期/未通过的场次（多为人工亲改后未重跑门禁），都需要处理。"""
+    if meta.get("status", "").strip().lower() != "done":
+        return True
+    # 草稿缺失的完成态场次交给 --doctor 报告，这里不重新打开，避免自动选场卡死在同一场
+    if not (_common.DRAFTS / f"{scene}.md").exists():
+        return False
+    return _common.gate_status(scene) in REOPEN_GATE_STATES
+
+
 def select_target_scene(cfg: dict) -> tuple[str | None, str | None]:
     """
     自动选择下一个待推进场次：
@@ -126,7 +138,7 @@ def select_target_scene(cfg: dict) -> tuple[str | None, str | None]:
                     f"project_config.json 中配置的校准场次 `{sc}` 在 01_outline/scenes/ 中不存在，请先补齐场景卡。",
                 )
             _, meta = card_map[sc]
-            if meta.get("status", "").strip().lower() != "done":
+            if _needs_attention(sc, meta):
                 return sc, None
         return (
             None,
@@ -134,12 +146,13 @@ def select_target_scene(cfg: dict) -> tuple[str | None, str | None]:
             f"全部校准场次（{', '.join(cal_scenes)}）均已完成！\n"
             "根据“先校准、后量产”原则，已暂停派发后续场次。\n"
             "请人类作者通读校准场次；若需亲手批改，请先运行 `python 06_system/tools/snapshot.py <SCENE> --kind human`，"
-            "改完运行 `python 06_system/tools/reconcile_canon.py --diff-human <SCENE>` 更新偏好画像；\n"
+            "改完运行 `python 06_system/tools/reconcile_canon.py --diff-human <SCENE>` 更新偏好画像，"
+            "再运行一次 `python 06_system/tools/next_step.py`（它会提示对改过的场次重跑门禁）；\n"
             '确认无系统性偏差后，请将 `00_bible/project_config.json` 中的 `"calibration_approved"` 改为 `true` 以解锁全书推进。',
         )
 
     for sc, _, meta in cards:
-        if meta.get("status", "").strip().lower() != "done":
+        if _needs_attention(sc, meta):
             return sc, None
 
     return (
@@ -153,6 +166,57 @@ def select_target_scene(cfg: dict) -> tuple[str | None, str | None]:
     )
 
 
+def _gate_step(scene: str, draft_path: Path) -> bool:
+    """门禁未运行、已过期或未通过时打印下一步并返回 True；门禁已通过（PASS / WAIVED）返回 False。"""
+    gate_data = _common.load_gate(scene)
+    if gate_data is not None and gate_data.get("_error"):
+        gate_data = None
+    cur_sha = _common.draft_sha256(draft_path)
+
+    if not gate_data or gate_data.get("draft_sha") != cur_sha:
+        reason = "尚未运行门禁" if not gate_data else "草稿内容已变动，原门禁记录已过期（STALE）"
+        print(f"=== 下一步：[{scene}] 运行硬门禁验收（gate）===")
+        print(f"原因：{reason}")
+        print("建议执行命令：")
+        print(f"  python 06_system/tools/audit_corpus.py --gate {scene}")
+        return True
+
+    try:
+        gate_res = int(gate_data.get("result", 1))
+    except (TypeError, ValueError):
+        gate_res = 1
+    if gate_res == 1:
+        hard_items = gate_data.get("hard", [])
+        hard_lines = "\n".join(f"- `({h.get('rule')})` {h.get('message')}" for h in hard_items)
+        hard_prompt = (
+            f"# {scene} 硬门禁定向修补指令\n\n"
+            f"请直接修改 `{str(_common.ROOT).replace(chr(92), '/')}/03_drafts/{scene}.md`，**仅修补**以下硬错误，"
+            "不要改动其他完好段落，也不要增删剧情：\n\n"
+            f"{hard_lines}\n"
+        )
+        prompt_rel = _write_prompt(f"{scene}_hardfix_prompt.md", hard_prompt)
+        print(f"=== 下一步：[{scene}] 打回修补硬错误（fix_hard_gate）===")
+        print("未通过的硬错误（不可豁免）：")
+        print(hard_lines)
+        print(f"定向修补提示词已生成至：{prompt_rel}")
+        print(f"修补完成后请重新运行：python 06_system/tools/audit_corpus.py --gate {scene}")
+        return True
+
+    if gate_res == 2:
+        waivers = gate_data.get("waivers", {})
+        pending_reviews = [r for r in gate_data.get("reviews", []) if r.get("rule") not in waivers]
+        print(f"=== 下一步：[{scene}] 评估门禁需审核项（resolve_gate_review）===")
+        print("以下项目需修订或由主编/作者给出艺术豁免理由：")
+        for r in pending_reviews:
+            print(f"  - ({r.get('rule')}) {r.get('message')}")
+        ack_example = " ".join(f'--ack {r.get("rule")}:"<豁免理由>"' for r in pending_reviews)
+        print("若确认修改正文，修改后重跑 `--gate`；若确认为有意艺术选择，可运行：")
+        print(f"  python 06_system/tools/audit_corpus.py --gate {scene} {ack_example}")
+        return True
+
+    return False
+
+
 def inspect_scene(scene: str, cfg: dict, rereview: bool = False) -> int:
     card_path = _common.OUTLINE / "scenes" / f"{scene}.md"
     if not card_path.exists():
@@ -161,12 +225,24 @@ def inspect_scene(scene: str, cfg: dict, rereview: bool = False) -> int:
 
     meta, _ = _common.parse_frontmatter(card_path)
     status = meta.get("status", "pending").strip().lower()
-    if status == "done":
-        print(f"场次 {scene} 已完成（status: done）。请直接运行 `python 06_system/tools/next_step.py` 获取下一场。")
-        return 0
-
     pdir = _prompts_dir()
     draft_path = _common.DRAFTS / f"{scene}.md"
+
+    if status == "done":
+        gs = _common.gate_status(scene)
+        if draft_path.exists() and gs in REOPEN_GATE_STATES:
+            print(
+                f"注意：{scene} 已标记 done，但门禁状态为 `{gs}`"
+                "（常见原因：人工亲改或主编微调正文后未重跑门禁）。"
+            )
+            _gate_step(scene, draft_path)
+            print(
+                "门禁通过后，若改动涉及事实（道具、时间、在场人物、伏笔），"
+                f"请重新派发收尾者更新 `04_summaries/{scene}.md` 与账本。"
+            )
+            return 0
+        print(f"场次 {scene} 已完成（status: done）。请直接运行 `python 06_system/tools/next_step.py` 获取下一场。")
+        return 0
 
     # 1. 未写草稿 -> 写作
     if not draft_path.exists():
@@ -218,9 +294,11 @@ def inspect_scene(scene: str, cfg: dict, rereview: bool = False) -> int:
         latest_round = 2
         latest_verdicts = verdicts_r2
 
-    # 4. 最新一轮存在 REVISE 且未做该轮备份 -> 修订
+    # 4. 最新一轮存在 REVISE，且修订尚未落笔（没有该轮备份，或草稿与备份完全相同）-> 修订
     rev_backup = _common.DRAFTS / f"{scene}.r{latest_round}.md"
-    if "REVISE" in latest_verdicts.values() and not rev_backup.exists():
+    backup_exists = rev_backup.exists()
+    revision_landed = backup_exists and _common.draft_sha256(rev_backup) != _common.draft_sha256(draft_path)
+    if "REVISE" in latest_verdicts.values() and not revision_landed:
         reviser_tpl = (pdir / "06_reviser.md").read_text(encoding="utf-8")
         prompt_rel = _write_prompt(
             f"{scene}_revise_r{latest_round}_prompt.md",
@@ -229,9 +307,17 @@ def inspect_scene(scene: str, cfg: dict, rereview: bool = False) -> int:
         need_fix_roles = [r for r, v in latest_verdicts.items() if v == "REVISE"]
         print(f"=== 下一步：[{scene}] 第 {latest_round} 轮合并修订（revise_r{latest_round}）===")
         print(f"提出 REVISE 的审稿角色：{', '.join(need_fix_roles)}")
-        print("建议执行命令：")
-        print(f"  1. python 06_system/tools/snapshot.py {scene} --kind revision --round {latest_round}")
-        print(f"  2. 派发修订子代理（novel-reviser），任务提示词已生成至：{prompt_rel}")
+        if backup_exists:
+            print(
+                f"备份 `03_drafts/{rev_backup.name}` 已存在，但草稿与备份完全相同：修订尚未落笔，"
+                "请（重新）派发修订者。"
+            )
+            print("建议执行命令：")
+            print(f"  1. 派发修订子代理（novel-reviser），任务提示词已生成至：{prompt_rel}")
+        else:
+            print("建议执行命令：")
+            print(f"  1. python 06_system/tools/snapshot.py {scene} --kind revision --round {latest_round}")
+            print(f"  2. 派发修订子代理（novel-reviser），任务提示词已生成至：{prompt_rel}")
         return 0
 
     # 5. 第 1 轮已修订且调度显式请求 --rereview -> 进入第 2 轮复审
@@ -245,56 +331,19 @@ def inspect_scene(scene: str, cfg: dict, rereview: bool = False) -> int:
             print(f"     - {pr}")
         return 0
 
-    # 6. 门禁验收（检查 gate.json 是否存在且未过期）
-    gate_path = _common.REVIEWS / f"{scene}_gate.json"
-    cur_sha = _common.draft_sha256(draft_path)
-    gate_data = None
-    if gate_path.exists():
-        try:
-            gate_data = json.loads(gate_path.read_text(encoding="utf-8"))
-        except Exception:
-            gate_data = None
-
-    if not gate_data or gate_data.get("draft_sha") != cur_sha:
-        reason = "尚未运行门禁" if not gate_data else "草稿内容已变动，原门禁记录已过期（STALE）"
-        print(f"=== 下一步：[{scene}] 运行硬门禁验收（gate）===")
-        print(f"原因：{reason}")
-        print("建议执行命令：")
-        print(f"  python 06_system/tools/audit_corpus.py --gate {scene}")
-        return 0
-
-    gate_res = int(gate_data.get("result", 1))
-    if gate_res == 1:
-        hard_items = gate_data.get("hard", [])
-        hard_lines = "\n".join(f"- `({h.get('rule')})` {h.get('message')}" for h in hard_items)
-        hard_prompt = (
-            f"# {scene} 硬门禁定向修补指令\n\n"
-            f"请直接修改 `{str(_common.ROOT).replace(chr(92), '/')}/03_drafts/{scene}.md`，**仅修补**以下硬错误，"
-            "不要改动其他完好段落，也不要增删剧情：\n\n"
-            f"{hard_lines}\n"
-        )
-        prompt_rel = _write_prompt(f"{scene}_hardfix_prompt.md", hard_prompt)
-        print(f"=== 下一步：[{scene}] 打回修补硬错误（fix_hard_gate）===")
-        print("未通过的硬错误（不可豁免）：")
-        print(hard_lines)
-        print(f"定向修补提示词已生成至：{prompt_rel}")
-        print(f"修补完成后请重新运行：python 06_system/tools/audit_corpus.py --gate {scene}")
-        return 0
-
-    if gate_res == 2:
-        waivers = gate_data.get("waivers", {})
-        pending_reviews = [r for r in gate_data.get("reviews", []) if r.get("rule") not in waivers]
-        print(f"=== 下一步：[{scene}] 评估门禁需审核项（resolve_gate_review）===")
-        print("以下项目需修订或由主编/作者给出艺术豁免理由：")
-        for r in pending_reviews:
-            print(f"  - ({r.get('rule')}) {r.get('message')}")
-        ack_example = " ".join(f'--ack {r.get("rule")}:"<豁免理由>"' for r in pending_reviews)
-        print("若确认修改正文，修改后重跑 `--gate`；若确认为有意艺术选择，可运行：")
-        print(f"  python 06_system/tools/audit_corpus.py --gate {scene} {ack_example}")
+    # 6. 门禁验收（检查 gate.json 是否存在、未过期且已通过）
+    if _gate_step(scene, draft_path):
         return 0
 
     # 7. 主编重场力度把关（读取 features.intensity_lead_gate 开关）
-    intensity = int(meta.get("intensity", "0") or "0")
+    intensity = _common.parse_intensity(meta.get("intensity"))
+    if intensity is None:
+        print(
+            f"错误：{scene}.md 的 intensity=`{meta.get('intensity', '')}` 无法解析为 0–3 的整数，"
+            "无法判断是否需要主编力度把关；请修正场景卡后重试。",
+            file=sys.stderr,
+        )
+        return 1
     lead_enabled = bool(cfg.get("features", {}).get("intensity_lead_gate", True))
     lead_path = _common.REVIEWS / f"{scene}_lead.md"
     if intensity >= 2 and lead_enabled and not lead_path.exists():
@@ -304,7 +353,16 @@ def inspect_scene(scene: str, cfg: dict, rereview: bool = False) -> int:
         print(f"  2. 如有必要直接微调 1–5 处力道句，并将审改记录写入 `05_reviews/{scene}_lead.md`（若改了正文需重跑 `--gate`）。")
         return 0
 
-    # 8. 场后收尾记账
+    # 8. 场后收尾记账（摘要已存在说明收尾者跑过，只是没把 status 改成 done，不重复派发）
+    summary_path = _common.SUMMARIES / f"{scene}.md"
+    if summary_path.exists():
+        print(f"=== 下一步：[{scene}] 确认收尾并标记完成（confirm_finalize）===")
+        print(f"`04_summaries/{scene}.md` 已存在，但场景卡 status 仍不是 done。")
+        print("  1. 核对收尾者是否已完成 07_finalizer.md 中的全部更新（账本、意象表、伏笔、灵感箱、characters_present）；")
+        print(f"  2. 确认无误后，把 `01_outline/scenes/{scene}.md` 的 status 改为 done；")
+        print(f"  如需整体重做收尾，先删除 `04_summaries/{scene}.md` 再运行本命令。")
+        return 0
+
     finalizer_tpl = (pdir / "07_finalizer.md").read_text(encoding="utf-8")
     prompt_rel = _write_prompt(f"{scene}_finalize_prompt.md", _render_template(finalizer_tpl, scene=scene))
     print(f"=== 下一步：[{scene}] 场后收尾与状态记账（finalize）===")
@@ -325,6 +383,11 @@ def main() -> int:
     if args.scene:
         return inspect_scene(args.scene, cfg, rereview=args.rereview)
 
+    if not cfg.get("calibration_scenes") and not cfg.get("calibration_approved", False):
+        print(
+            "提示：`project_config.json` 尚未配置 `calibration_scenes`，“先校准、后量产”锁未启用；"
+            "如需启用，请在大纲阶段登记 2–3 场校准场次。\n"
+        )
     target, msg = select_target_scene(cfg)
     if target is None:
         print(msg)

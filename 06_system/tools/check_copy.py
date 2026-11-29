@@ -75,25 +75,35 @@ def collect_reference_files(target: Path) -> list[Path]:
     return refs
 
 
+MASK = "\x00"  # normalize_text 只保留汉字与英数字，因此这个字符不会出现在正文里
+
+
+def mask_allowlisted(norm: str, allowlist: list[str]) -> str:
+    """把白名单叠句在规范化文本中替换为分隔符，使任何跨越叠句边界的片段都不会被当成复抄。"""
+    for entry in sorted(allowlist, key=len, reverse=True):
+        norm = norm.replace(entry, MASK)
+    return norm
+
+
+def make_masked_ngrams(norm: str, n: int) -> dict[str, int]:
+    return {g: i for g, i in make_ngrams(norm, n).items() if MASK not in g}
+
+
 def find_copy_overlaps(target: Path, n: int = 10) -> list[tuple[str, list[str]]]:
-    target_norm = normalize_text(target.read_text(encoding="utf-8"))
+    allowlist = load_allowlist()
+    target_norm = mask_allowlisted(normalize_text(target.read_text(encoding="utf-8")), allowlist)
     if len(target_norm) < n:
         return []
-    allowlist = load_allowlist()
-    target_grams = make_ngrams(target_norm, n)
+    target_grams = make_masked_ngrams(target_norm, n)
     refs = collect_reference_files(target)
     if not refs:
         return []
 
     collisions: list[tuple[str, list[str]]] = []
     for ref in refs:
-        ref_norm = normalize_text(ref.read_text(encoding="utf-8"))
-        ref_grams = make_ngrams(ref_norm, n)
-        hits = [
-            g
-            for g in target_grams
-            if g in ref_grams and not any(g in allowed for allowed in allowlist)
-        ]
+        ref_norm = mask_allowlisted(normalize_text(ref.read_text(encoding="utf-8")), allowlist)
+        ref_grams = make_masked_ngrams(ref_norm, n)
+        hits = [g for g in target_grams if g in ref_grams]
         if hits:
             deduped: list[str] = []
             for h in hits:
