@@ -14,9 +14,10 @@
 """
 from __future__ import annotations
 
-import argparse
+import hashlib
 import re
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -46,7 +47,7 @@ def load_allowlist() -> list[str]:
     if not ap.exists():
         return []
     entries: list[str] = []
-    for line in ap.read_text(encoding="utf-8").splitlines():
+    for line in ap.read_text(encoding="utf-8-sig").splitlines():
         s = line.strip()
         if not s or s.startswith("#"):
             continue
@@ -56,23 +57,24 @@ def load_allowlist() -> list[str]:
     return entries
 
 
-def collect_reference_files(target: Path) -> list[Path]:
+def collect_reference_files(target: Path | None = None) -> list[Path]:
     refs: list[Path] = []
-    t_resolved = target.resolve()
     cal_dir = _common.BIBLE / "calibration"
     if cal_dir.exists():
         for p in sorted(cal_dir.glob("*.md")):
-            if p.name != "README.md" and not _common.is_derivative(p) and p.resolve() != t_resolved:
+            if p.name != "README.md" and not _common.is_derivative(p):
                 refs.append(p)
     if _common.DRAFTS.exists():
         for p in sorted(_common.DRAFTS.glob("S*.md")):
             if (
                 _common.SCENE_CODE_RE.match(p.stem)
                 and not _common.is_derivative(p)
-                and p.resolve() != t_resolved
             ):
                 refs.append(p)
-    return refs
+    if target is None:
+        return refs
+    target = target.resolve()
+    return [p for p in refs if p.resolve() != target]
 
 
 MASK = "\x00"  # normalize_text 只保留汉字与英数字，因此这个字符不会出现在正文里
@@ -89,33 +91,45 @@ def make_masked_ngrams(norm: str, n: int) -> dict[str, int]:
     return {g: i for g, i in make_ngrams(norm, n).items() if MASK not in g}
 
 
-def find_copy_overlaps(target: Path, n: int = 10) -> list[tuple[str, list[str]]]:
-    allowlist = load_allowlist()
-    target_norm = mask_allowlisted(normalize_text(target.read_text(encoding="utf-8")), allowlist)
-    if len(target_norm) < n:
-        return []
-    target_grams = make_masked_ngrams(target_norm, n)
-    refs = collect_reference_files(target)
-    if not refs:
-        return []
+class CopyIndex:
+    """同一批草稿和校准稿共享倒排索引。保留全部重合字串，供门禁核对批准范围。"""
 
-    collisions: list[tuple[str, list[str]]] = []
-    for ref in refs:
-        ref_norm = mask_allowlisted(normalize_text(ref.read_text(encoding="utf-8")), allowlist)
-        ref_grams = make_masked_ngrams(ref_norm, n)
-        hits = [g for g in target_grams if g in ref_grams]
-        if hits:
-            deduped: list[str] = []
-            for h in hits:
-                if not deduped or h[:4] not in deduped[-1]:
-                    deduped.append(h)
-            rel_ref = (
-                str(ref.relative_to(_common.ROOT)).replace("\\", "/")
-                if ref.is_relative_to(_common.ROOT)
-                else ref.name
-            )
-            collisions.append((rel_ref, deduped))
-    return collisions
+    def __init__(self, documents: dict[Path, str], n: int = 10):
+        self.n = n
+        self.allowlist = load_allowlist()
+        self.grams_by_path = {}
+        self.sources_by_gram = defaultdict(list)
+        for path, raw in documents.items():
+            grams = self._grams(raw)
+            self.grams_by_path[path] = grams
+            for gram in grams:
+                self.sources_by_gram[gram].append(path)
+
+    def _grams(self, raw: str) -> dict[str, int]:
+        masked = mask_allowlisted(normalize_text(raw), self.allowlist)
+        return make_masked_ngrams(masked, self.n)
+
+    def overlaps(self, target: Path) -> list[tuple[str, list[str]]]:
+        target = target.resolve()
+        grams = self.grams_by_path.get(target)
+        if grams is None:
+            grams = self._grams(target.read_text(encoding="utf-8-sig"))
+        hits = defaultdict(list)
+        for gram in grams:
+            for source in self.sources_by_gram.get(gram, ()):
+                if source != target:
+                    hits[source].append(gram)
+        return [(p.relative_to(_common.ROOT).as_posix(), hits[p]) for p in sorted(hits)]
+
+
+def overlap_sha(source: str, grams: list[str]) -> str:
+    payload = "\0".join([source, *sorted(grams)])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def find_copy_overlaps(target: Path, n: int = 10) -> list[tuple[str, list[str]]]:
+    documents = {p: p.read_text(encoding="utf-8-sig") for p in collect_reference_files()}
+    return CopyIndex(documents, n).overlaps(target)
 
 
 def main() -> int:
@@ -124,6 +138,8 @@ def main() -> int:
     ap.add_argument("draft", help="Target draft markdown file to verify")
     ap.add_argument("--n", type=int, default=10, help="Consecutive character N-gram size (default: 10)")
     args = ap.parse_args()
+    if args.n < 1:
+        ap.error("--n 必须大于 0")
 
     target = Path(args.draft)
     if not target.is_absolute():
@@ -141,7 +157,7 @@ def main() -> int:
 
     print(f"FAIL：发现与历史文本连续 >= {args.n} 字重合，请改写下列复抄片段（合法叠句可加入 00_bible/copy_allowlist.txt）：")
     for ref_name, snippets in collisions:
-        print(f"  - 碰撞源：{ref_name}（共 {len(snippets)} 处片段）")
+        print(f"  - 碰撞源：{ref_name}（共 {len(snippets)} 个不同的重合字串）")
         for sn in snippets[:5]:
             print(f"      『{sn}』")
     return 1

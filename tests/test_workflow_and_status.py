@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import run_tool, seed_mini_project
+from tests.helpers import review_submission_path, run_tool, seed_mini_project
+import _common
 
 
 class TestWorkflowStatusAndExport(unittest.TestCase):
@@ -43,15 +44,18 @@ class TestWorkflowStatusAndExport(unittest.TestCase):
 
             # 3. 写入格式损坏的审稿单 -> 必须报格式不符返回 1
             for role in ("continuity", "style", "aiflavor", "lens"):
-                (proj / f"05_reviews/S02_r1_{role}.md").write_text("随便写点没有结论的话", encoding="utf-8")
+                review_submission_path(proj, "S02", 1, role).write_text("随便写点没有结论的话", encoding="utf-8")
             st_bad = run_tool(proj, "next_step.py", ["S02"])
             self.assertEqual(st_bad.returncode, 1)
             self.assertIn("格式不符", st_bad.stderr)
 
             # 4. 写合法审稿单（1 份 REVISE）-> revise_r1
-            for role in ("continuity", "style", "aiflavor"):
-                (proj / f"05_reviews/S02_r1_{role}.md").write_text("# 审稿\n- **结论**：`PASS`\n", encoding="utf-8")
-            (proj / "05_reviews/S02_r1_lens.md").write_text("# 审稿\n- **结论**：`REVISE`\n", encoding="utf-8")
+            sha = _common.draft_sha256(proj / "03_drafts/S02.md")
+            for role in ("continuity", "style", "aiflavor", "lens"):
+                verdict = "REVISE" if role == "lens" else "PASS"
+                review_submission_path(proj, "S02", 1, role).write_text(
+                    f"# 审稿\n- **草稿版本**：`{sha}`\n- **结论**：`{verdict}`\n", encoding="utf-8"
+                )
             st3 = run_tool(proj, "next_step.py", ["S02"])
             self.assertEqual(st3.returncode, 0, st3.stderr)
             self.assertIn("revise_r1", st3.stdout)

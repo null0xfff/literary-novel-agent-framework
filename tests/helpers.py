@@ -258,6 +258,12 @@ def seed_mini_project(dst: Path) -> Path:
     return proj
 
 
+def review_submission_path(proj: Path, scene: str, number: int, role: str) -> Path:
+    state = json.loads((proj / f"05_reviews/{scene}_review_state.json").read_text(encoding="utf-8"))
+    batch = state["rounds"][str(number)]["batch"]
+    return proj / "05_reviews/rounds" / scene / batch / f"{scene}_r{number}_{role}.md"
+
+
 def run_tool(proj: Path, script_name: str, args: list[str]) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["NOVEL_ROOT"] = str(proj)

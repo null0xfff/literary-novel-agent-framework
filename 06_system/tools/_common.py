@@ -12,11 +12,16 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import sys
+import tempfile
+from bisect import bisect_left
+from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Callable, NoReturn
 
 ROOT = Path(os.environ.get("NOVEL_ROOT") or Path(__file__).resolve().parents[2]).resolve()
 BIBLE = ROOT / "00_bible"
@@ -187,30 +192,38 @@ def strip_comments(text: str) -> str:
     return re.sub(r"<!--.*?-->", "", text, flags=re.S)
 
 
-def _is_valid_frontmatter_block(block: str) -> bool:
-    """仅当块内不含空行、至少含一行 ASCII `key:` 且每行均为键值或 `#` 注释时，才认定为元数据块。"""
-    lines = block.splitlines()
-    if not lines:
-        return False
-    has_kv = False
-    for ln in lines:
-        s = ln.strip()
-        if not s:
-            return False
-        if s.startswith("#"):
+_DRAFT_METADATA_KEYS = {
+    "title", "author", "date", "draft", "version", "scene", "status",
+    "part", "line", "pov", "time", "location", "characters_present",
+    "intensity", "target_words", "spark_ids", "voice_anchor",
+}
+
+
+def _frontmatter_fields(block: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in block.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
             continue
         if not _FM_KEY_RE.match(s):
-            return False
-        has_kv = True
-    return has_kv
+            return {}
+        key, value = s.split(":", 1)
+        key = key.strip()
+        if key in fields:
+            return {}
+        fields[key] = value.strip()
+    return fields
 
 
 def strip_frontmatter(text: str) -> str:
     """只剥离通过校验的元数据块，避免把正文首行与中段的 `---` 分场符误吞。"""
     clean = text.lstrip("\ufeff")
     m = _FM_BLOCK_RE.match(clean)
-    if m and _is_valid_frontmatter_block(m.group(1)):
-        return clean[m.end() :]
+    if m:
+        fields = _frontmatter_fields(m.group(1))
+        # 草稿可以采用剧本式人名标签。只剥离已识别的元数据，歧义内容按正文保留。
+        if fields and fields.keys() <= _DRAFT_METADATA_KEYS:
+            return clean[m.end() :]
     return clean
 
 
@@ -219,15 +232,10 @@ def parse_frontmatter(path: Path) -> tuple[dict[str, str], str]:
     m = _FM_BLOCK_RE.match(raw)
     meta: dict[str, str] = {}
     body = raw
-    if m and _is_valid_frontmatter_block(m.group(1)):
-        for line in m.group(1).splitlines():
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            if ":" in line:
-                k, v = line.split(":", 1)
-                meta[k.strip()] = v.strip()
-        body = raw[m.end() :]
+    if m:
+        meta = _frontmatter_fields(m.group(1))
+        if meta:
+            body = raw[m.end() :]
     return meta, strip_comments(body).strip()
 
 
@@ -235,9 +243,39 @@ def split_codes(s: str) -> list[str]:
     return [c.strip().strip("`") for c in re.split(r"[,，\s]+", s or "") if c.strip()]
 
 
+def text_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
 def draft_sha256(path: Path) -> str:
-    raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    return text_sha256(path.read_text(encoding="utf-8-sig"))
+
+
+@contextmanager
+def file_lock(path: Path):
+    """通过稳定的同名文件串行化发布操作。进程退出时系统自动释放锁。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """在目标目录写好 UTF-8 临时文件，再一次性替换目标。"""
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    tmp_path = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as temp:
+            temp.write(content)
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def parse_intensity(value: str | None) -> int | None:
@@ -342,6 +380,18 @@ def load_config() -> dict[str, Any]:
         raise ConfigError(f"{cfg_path.name}: `calibration_approved` 必须是布尔值")
     if "features" in raw and not isinstance(raw["features"], dict):
         raise ConfigError(f"{cfg_path.name}: `features` 必须是对象")
+    for line, settings in raw.get("lines", {}).items():
+        if not isinstance(settings, dict):
+            raise ConfigError(f"{cfg_path.name}: lines.{line} 必须是对象")
+    for index, part in enumerate(raw.get("parts", [])):
+        if not isinstance(part, dict):
+            raise ConfigError(f"{cfg_path.name}: parts[{index}] 必须是对象")
+    for scene in raw.get("calibration_scenes", []):
+        if not isinstance(scene, str) or not SCENE_CODE_RE.fullmatch(scene.strip()):
+            raise ConfigError(f"{cfg_path.name}: calibration_scenes 含无效场次 {scene!r}")
+    for key in DEFAULT_PROJECT_CONFIG["features"]:
+        if key in raw.get("features", {}) and not isinstance(raw["features"][key], bool):
+            raise ConfigError(f"{cfg_path.name}: features.{key} 必须是布尔值")
 
     merged = deep_merge(DEFAULT_PROJECT_CONFIG, raw)
     if "lines" in raw:
@@ -349,6 +399,50 @@ def load_config() -> dict[str, Any]:
     if "parts" in raw:
         merged["parts"] = copy.deepcopy(raw["parts"])
     return merged
+
+
+def _threshold(value: Any, field: str, default: int | float) -> int | float:
+    """接受 JSON 数值与既有配置中的数字字符串，在使用阈值前检查范围。"""
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        if isinstance(default, int):
+            if isinstance(value, float) and not value.is_integer():
+                raise ValueError
+            number = int(value)
+        else:
+            number = float(value)
+        if not math.isfinite(number) or number < 0:
+            raise ValueError
+        if field.endswith("ratio") and number > 1:
+            raise ValueError
+        if field.endswith("pct_long_line") and number > 100:
+            raise ValueError
+        if ("consecutive_" in field or field.endswith("scope_sentences")) and number < 1:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(f"linter_rules.{field} 的阈值无效：{value!r}") from exc
+    return number
+
+
+def _validate_pattern_items(items: list, key: str, *, literal: bool = False) -> None:
+    for index, item in enumerate(items):
+        field = f"{key}[{index}]"
+        if not isinstance(item, dict):
+            raise ConfigError(f"linter_rules.{field} 必须是对象")
+        pattern = item.get("pattern")
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ConfigError(f"linter_rules.{field}.pattern 必须是非空字符串")
+        if not literal:
+            _validate_regex(pattern, f"{field}.pattern")
+        if "exclude" in item:
+            _validate_regex(item["exclude"], f"{field}.exclude")
+        for prop in ("id", "message", "label", "kind"):
+            if prop in item and not isinstance(item[prop], str):
+                raise ConfigError(f"linter_rules.{field}.{prop} 必须是字符串")
+        for prop, default in (("window_total", 4), ("window_scene_ratio", 0.5), ("fatigue_total", 8)):
+            if prop in item:
+                item[prop] = _threshold(item[prop], f"{field}.{prop}", default)
 
 
 def load_rules() -> dict[str, Any]:
@@ -370,28 +464,26 @@ def load_rules() -> dict[str, Any]:
         raise ConfigError(f"{rules_path.name}: `simile_regex` 必须是字符串")
 
     merged = deep_merge(DEFAULT_LINTER_RULES, raw)
+    if not all(isinstance(entry, str) for entry in merged["ai_cliches"]):
+        raise ConfigError("linter_rules.ai_cliches 必须是字符串数组")
+    if not isinstance(merged["dialogue_closing_label"], str):
+        raise ConfigError("linter_rules.dialogue_closing_label 必须是字符串")
+    merged["closing_scope_sentences"] = _threshold(merged["closing_scope_sentences"], "closing_scope_sentences", 1)
+    for key, default in DEFAULT_LINTER_RULES["rhythm_gate"].items():
+        merged["rhythm_gate"][key] = _threshold(merged["rhythm_gate"][key], f"rhythm_gate.{key}", default)
     _validate_regex(merged.get("simile_regex", ""), "linter_rules.simile_regex")
-    for idx, item in enumerate(merged.get("hard_forbidden_patterns", [])):
-        if not isinstance(item, dict):
-            raise ConfigError(f"linter_rules.hard_forbidden_patterns[{idx}] 必须是对象")
-        _validate_regex(item.get("pattern", ""), f"hard_forbidden_patterns[{idx}].pattern")
+    for key in ("hard_forbidden_patterns", "closing_buckets", "tracked_patterns_regex", "tracked_phrases"):
+        _validate_pattern_items(merged[key], key, literal=(key == "tracked_phrases"))
     for lid, items in merged.get("line_forbidden_patterns", {}).items():
         if not isinstance(items, list):
             raise ConfigError(f"linter_rules.line_forbidden_patterns[{lid}] 必须是数组")
-        for idx, item in enumerate(items):
-            if not isinstance(item, dict):
-                raise ConfigError(f"line_forbidden_patterns[{lid}][{idx}] 必须是对象")
-            _validate_regex(item.get("pattern", ""), f"line_forbidden_patterns[{lid}][{idx}].pattern")
-    for idx, item in enumerate(merged.get("closing_buckets", [])):
-        if not isinstance(item, dict):
-            raise ConfigError(f"linter_rules.closing_buckets[{idx}] 必须是对象")
-        _validate_regex(item.get("pattern", ""), f"closing_buckets[{idx}].pattern")
-        if "exclude" in item:
-            _validate_regex(item.get("exclude", ""), f"closing_buckets[{idx}].exclude")
-    for idx, item in enumerate(merged.get("tracked_patterns_regex", [])):
-        if not isinstance(item, dict):
-            raise ConfigError(f"linter_rules.tracked_patterns_regex[{idx}] 必须是对象")
-        _validate_regex(item.get("pattern", ""), f"tracked_patterns_regex[{idx}].pattern")
+        _validate_pattern_items(items, f"line_forbidden_patterns[{lid}]")
+    for lid, patterns in merged["opening_stereotype_patterns"].items():
+        patterns = [patterns] if isinstance(patterns, str) else patterns
+        if not isinstance(patterns, list):
+            raise ConfigError(f"linter_rules.opening_stereotype_patterns[{lid}] 必须是正则或正则数组")
+        for idx, pattern in enumerate(patterns):
+            _validate_regex(pattern, f"opening_stereotype_patterns[{lid}][{idx}]")
     return merged
 
 
@@ -426,62 +518,85 @@ def derived_appearances(char_code: str, before_scene: str | None = None) -> int:
     return count
 
 
+GATE_CONTEXT_VERSION = 2
+
+
+class GateContext:
+    """一次命令内共用的草稿摘要、校准稿和查重索引。"""
+
+    def __init__(self, rules: dict[str, Any], cards=None):
+        import check_copy
+
+        self.rules = rules
+        cards = iter_scene_cards() if cards is None else cards
+        self.lines = {sc: meta.get("line") or "?" for sc, _, meta in cards}
+        self.documents = {}
+        self.draft_shas = {}
+        self.calibrations = defaultdict(list)
+        for path in check_copy.collect_reference_files():
+            raw = path.read_text(encoding="utf-8-sig")
+            self.documents[path] = raw
+            digest = text_sha256(raw)
+            if path.parent == DRAFTS:
+                self.draft_shas[path.stem] = digest
+            else:
+                self.calibrations[path.stem.split("_", 1)[0]].append((path.name, digest))
+        self.copy_index = check_copy.CopyIndex(self.documents)
+        self.ordered = sorted((scene_sort_key(code), code) for code in self.draft_shas)
+        self.drafts = [code for _, code in self.ordered]
+        self.positions = {code: pos for pos, code in enumerate(self.drafts)}
+        self.codes_by_path = {DRAFTS / f"{code}.md": code for code in self.drafts}
+        self.by_line = defaultdict(list)
+        for order_key, code in self.ordered:
+            self.by_line[self.lines.get(code, "?")].append((order_key, code))
+
+    def _prior_window(self, ordered: list, scene: str, size: int) -> list[tuple[str, str]]:
+        # S01 与 S1 的数字相等时，以正式文件名稳定排序；验收和指纹使用同一序列。
+        end = bisect_left(ordered, (scene_sort_key(scene), scene))
+        # 窗口含本场；疲劳统计配置 0 表示使用全部前序草稿。
+        start = max(0, end - size + 1) if size else 0
+        return [(code, self.draft_shas[code]) for _, code in ordered[start:end]]
+
+    def sha(self, scene: str, overlaps=None) -> str:
+        import check_copy
+
+        if overlaps is None:
+            overlaps = self.copy_index.overlaps(DRAFTS / f"{scene}.md") if scene in self.draft_shas else []
+        line = self.lines.get(scene, "?")
+        rules = self.rules
+        rhythm = {key: rules["rhythm_gate"][key] for key in DEFAULT_LINTER_RULES["rhythm_gate"]
+                  if not key.startswith("mirror_")}
+        prior_window = max(rhythm["consecutive_closing_repeat_window"], rhythm["consecutive_simile_drought_max"])
+        if rules["tracked_phrases"] or rules["tracked_patterns_regex"]:
+            fatigue = rhythm["fatigue_window"]
+            prior_window = max(prior_window, fatigue) if fatigue else 0
+        opening = rules["opening_stereotype_patterns"].get(line, [])
+        effective = {key: rules[key] for key in (
+            "hard_forbidden_patterns", "closing_buckets", "closing_scope_sentences",
+            "dialogue_closing_label", "simile_regex",
+        )}
+        for key in ("tracked_phrases", "tracked_patterns_regex"):
+            effective[key] = [
+                {k: item[k] for k in ("pattern", "label", "window_total", "window_scene_ratio") if k in item}
+                for item in rules[key]
+            ]
+        payload = {
+            "version": GATE_CONTEXT_VERSION, "line": line, "rules": effective, "rhythm": rhythm,
+            "line_forbidden": rules["line_forbidden_patterns"].get(line, []), "opening": opening,
+            "baseline": self.calibrations[line],
+            "prior": self._prior_window(self.ordered, scene, prior_window),
+            "prior_line": self._prior_window(self.by_line[line], scene, rhythm["consecutive_opening_stereotype_max"])
+            if opening else [],
+            "overlaps": [(src, check_copy.overlap_sha(src, grams)) for src, grams in overlaps],
+        }
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def gate_context_sha(
     scene_code: str, cfg: dict[str, Any] | None = None, rules: dict[str, Any] | None = None
 ) -> str:
-    """
-    计算决定某场门禁结论的完整上下文指纹（不含本场正文自身 SHA）：
-    包含生效规则、本场叙事线、校准样本、查重白名单及严格早于本场的前序草稿。
-    任一要素变化均会使历史 PASS/WAIVED 结论变为 STALE 需重验。
-    """
-    eff_cfg = cfg if cfg is not None else load_config()
-    eff_rules = rules if rules is not None else load_rules()
-
-    card = OUTLINE / "scenes" / f"{scene_code}.md"
-    line_id = "?"
-    if card.exists():
-        meta, _ = parse_frontmatter(card)
-        line_id = meta.get("line", "?") or "?"
-
-    cal_hashes: list[list[str]] = []
-    cal_dir = BIBLE / "calibration"
-    if cal_dir.exists():
-        for p in sorted(cal_dir.glob("*.md")):
-            if p.name == "README.md" or is_derivative(p):
-                continue
-            lid = p.stem.split("_", 1)[0]
-            if lid == line_id or line_id == "?":
-                cal_hashes.append([p.name, draft_sha256(p)])
-
-    allow_path = BIBLE / "copy_allowlist.txt"
-    allow_sha = draft_sha256(allow_path) if allow_path.exists() else ""
-
-    cur_key = scene_sort_key(scene_code)
-    prior_drafts: list[list[str]] = []
-    if DRAFTS.exists():
-        card_lines = {sc: m.get("line", "?") for sc, _, m in iter_scene_cards()}
-        d_files = sorted(
-            [
-                p
-                for p in DRAFTS.glob("S*.md")
-                if SCENE_CODE_RE.match(p.stem)
-                and not is_derivative(p)
-                and scene_sort_key(p.stem) < cur_key
-            ],
-            key=lambda p: scene_sort_key(p.stem),
-        )
-        for p in d_files:
-            prior_drafts.append([p.stem, card_lines.get(p.stem, "?"), draft_sha256(p)])
-
-    payload = {
-        "rules": eff_rules,
-        "line": line_id,
-        "calibrations": cal_hashes,
-        "allowlist_sha": allow_sha,
-        "prior_drafts": prior_drafts,
-    }
-    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:16]
+    return GateContext(rules if rules is not None else load_rules()).sha(scene_code)
 
 
 def load_gate(scene_code: str) -> dict[str, Any] | None:
@@ -496,7 +611,8 @@ def load_gate(scene_code: str) -> dict[str, Any] | None:
 
 
 def gate_status(
-    scene_code: str, cfg: dict[str, Any] | None = None, rules: dict[str, Any] | None = None
+    scene_code: str, cfg: dict[str, Any] | None = None, rules: dict[str, Any] | None = None,
+    context: GateContext | None = None,
 ) -> str:
     """返回门禁状态：`-`（未运行）/ `ERR` / `STALE` / `HARD` / `REVIEW` / `WAIVED` / `PASS`。"""
     data = load_gate(scene_code)
@@ -505,10 +621,15 @@ def gate_status(
     if data.get("_error"):
         return "ERR"
     dpath = DRAFTS / f"{scene_code}.md"
-    if not dpath.exists() or data.get("draft_sha") != draft_sha256(dpath):
+    if not dpath.exists():
         return "STALE"
     try:
-        expected_ctx = gate_context_sha(scene_code, cfg=cfg, rules=rules)
+        if context is None:
+            context = GateContext(rules if rules is not None else load_rules())
+        scene_code = context.codes_by_path.get(dpath, scene_code)
+        if data.get("draft_sha") != context.draft_shas.get(scene_code):
+            return "STALE"
+        expected_ctx = context.sha(scene_code)
     except ConfigError:
         return "ERR"
     if data.get("context_sha") != expected_ctx:
@@ -521,95 +642,169 @@ def gate_status(
         return "HARD"
     if res == 2:
         return "REVIEW"
-    return "WAIVED" if data.get("waivers") else "PASS"
+    if res == 0:
+        return "WAIVED" if data.get("waivers") else "PASS"
+    return "ERR"
 
 
 # ---------- Markdown 表格与统一隔离工具 ----------
 
 
+_MD_DELIMITER = re.compile(r"(?<!\\)(?:\\\\)*(\|)")
+
+
+MD_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$")
+
+
 def split_md_row(line: str) -> list[str]:
-    s = line.strip()
-    inner = s[1:-1] if s.endswith("|") and len(s) > 1 else s[1:]
-    return [c.strip() for c in re.split(r"(?<!\\)\|", inner)]
+    text = line.strip()
+    cuts = [m.start(1) for m in _MD_DELIMITER.finditer(text)]
+    bounds = [-1, *cuts, len(text)]
+    cells = [text[a + 1:b].strip() for a, b in zip(bounds, bounds[1:])]
+    if cuts and cuts[-1] == len(text) - 1:
+        cells.pop()
+    if cuts and cuts[0] == 0:
+        cells.pop(0)
+    return cells
 
 
 def is_md_sep(line: str) -> bool:
-    return "-" in line and re.fullmatch(r"\|?[\s:\-|]+\|?", line.strip()) is not None
+    cells = split_md_row(line)
+    return bool(cells) and all(re.fullmatch(r":?-+:?", cell) for cell in cells)
+
+
+def fenced_line_numbers(lines: list[str]) -> set[int]:
+    fenced: set[int] = set()
+    fence = ""
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if fence:
+            fenced.add(i)
+            if s.startswith(fence) and not s.strip(fence[0]):
+                fence = ""
+        else:
+            mark = re.match(r"^(~{3,}|`{3,})", s)
+            if mark:
+                fence = mark[1]
+                fenced.add(i)
+    return fenced
+
+
+_QUOTE_PREFIX = re.compile(r"^ {0,3}>[ \t]?")
+
+
+def _map_quoted_blocks(text: str, transform: Callable[[str], str]) -> str:
+    """单独处理引用的 Markdown，使引用内的标题范围止于该引用。"""
+    if ">" not in text:
+        return text
+    lines = text.splitlines()
+    fenced = fenced_line_numbers(lines)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        mark = _QUOTE_PREFIX.match(lines[i])
+        if not mark or i in fenced:
+            out.append(lines[i])
+            i += 1
+            continue
+        start = i
+        body: list[str] = []
+        while i < len(lines):
+            mark = _QUOTE_PREFIX.match(lines[i])
+            if mark:
+                body.append(lines[i][mark.end():])
+            elif (body and body[-1].strip() and lines[i].strip()
+                  and not MD_HEADING_RE.match(body[-1]) and not MD_HEADING_RE.match(lines[i])
+                  and not _LIST_ITEM_RE.match(lines[i])
+                  and not re.match(r"^\s*(?:[-*_]{3,}\s*$|~{3,}|`{3,}|\|)", lines[i])
+                  and not _MD_DELIMITER.search(body[-1])):
+                # Markdown 段落可省略续行的引用标记。
+                body.append(lines[i])
+            else:
+                break
+            i += 1
+        plain = "\n".join(body)
+        changed = transform(plain)
+        if changed == plain:
+            out.extend(lines[start:i])
+        elif changed:
+            out.extend("> " + line for line in changed.splitlines())
+    return "\n".join(out)
+
+
+def md_table_ranges(lines: list[str]):
+    """返回表格的半开行区间；省略外侧竖线的表通过下一行分隔符识别。"""
+    i = 0
+    fenced = fenced_line_numbers(lines)
+    while i < len(lines):
+        s = lines[i].lstrip()
+        has_pipe = _MD_DELIMITER.search(s)
+        if i in fenced or not has_pipe or i + 1 >= len(lines):
+            i += 1
+            continue
+        legacy_outer_rows = s.startswith("|") and lines[i + 1].lstrip().startswith("|")
+        if not (is_md_sep(lines[i + 1]) or legacy_outer_rows):
+            i += 1
+            continue
+        start = i
+        i += 2
+        while i < len(lines) and _MD_DELIMITER.search(lines[i]):
+            if i in fenced or MD_HEADING_RE.match(lines[i]):
+                break
+            i += 1
+        yield start, i
 
 
 def parse_md_tables(text: str) -> list[tuple[int, list[str], list[tuple[int, list[str]]]]]:
-    """返回文档中所有 Markdown 表格：[(起始行号1-based, header_cells, [(行号, row_cells), ...]), ...]"""
+    """返回表头、数据行与对应的源文件行号。"""
     lines = text.splitlines()
-    tables: list[tuple[int, list[str], list[tuple[int, list[str]]]]] = []
-    i = 0
-    in_fence = False
-    while i < len(lines):
-        if re.match(r"^\s*```", lines[i]):
-            in_fence = not in_fence
-            i += 1
-            continue
-        if in_fence or not lines[i].strip().startswith("|"):
-            i += 1
-            continue
-        start = i + 1
-        block_lines: list[tuple[int, str]] = []
-        while i < len(lines) and lines[i].strip().startswith("|"):
-            block_lines.append((i + 1, lines[i]))
-            i += 1
-        if len(block_lines) < 2:
-            continue
-        header = split_md_row(block_lines[0][1])
-        has_sep = is_md_sep(block_lines[1][1])
-        body_start = 2 if has_sep else 1
-        rows = [(ln_no, split_md_row(ln)) for ln_no, ln in block_lines[body_start:]]
-        tables.append((start, header, rows))
+    tables = []
+    for start, end in md_table_ranges(lines):
+        body_start = start + (2 if is_md_sep(lines[start + 1]) else 1)
+        rows = [(i + 1, split_md_row(lines[i])) for i in range(body_start, end)]
+        tables.append((start + 1, split_md_row(lines[start]), rows))
     return tables
 
 
 def _find_id_col(header: list[str]) -> int:
-    for k, h in enumerate(header):
-        hs = h.strip()
-        if hs.upper() == "ID" or any(x in hs for x in ("ID", "编号", "序号")):
-            return k
+    labels = [re.sub(r"[\s*_]", "", re.split(r"[（(]", h, maxsplit=1)[0]).upper() for h in header]
+    # 文案中的“关联 ID”及表格序号不参与主键选择。
+    for candidate in ("ID", "线索ID", "伏笔ID", "灵感ID", "线索编号", "伏笔编号", "灵感编号", "编号", "序号"):
+        if candidate in labels:
+            return labels.index(candidate)
     return 0
 
 
+def select_id_rows(text: str, ids: set[str], source: str) -> list[tuple[list[str], list[list[str]]]]:
+    """按主键列选行，保留每张表的表头，拒绝把同一编号的多个条目混入包中。"""
+    selected = []
+    seen: set[str] = set()
+    for _, header, rows in parse_md_tables(text):
+        id_col = _find_id_col(header)
+        matches = []
+        for _, cells in rows:
+            if id_col >= len(cells):
+                continue
+            item_id = cells[id_col].strip().strip("`").upper()
+            if item_id not in ids:
+                continue
+            if item_id in seen:
+                raise ValueError(f"{source} 的 {item_id} 有多条记录，请确认主 ID 唯一后重新组包")
+            seen.add(item_id)
+            matches.append(cells)
+        if matches:
+            selected.append((header, matches))
+    return selected
+
+
 def redact_isolated_table_columns(text: str, marker: str = ISOLATE_MARK) -> str:
-    """对全文任意普通 Markdown 表格中表头带隔离标记（`写前隔离`）的列进行统一遮蔽。"""
+    text = _map_quoted_blocks(text, lambda inner: redact_isolated_table_columns(inner, marker))
     lines = text.splitlines()
-    out: list[str] = []
-    i = 0
-    in_fence = False
-    while i < len(lines):
-        if re.match(r"^\s*```", lines[i]):
-            in_fence = not in_fence
-            out.append(lines[i])
-            i += 1
-            continue
-        if in_fence or not lines[i].strip().startswith("|"):
-            out.append(lines[i])
-            i += 1
-            continue
-        block: list[str] = []
-        while i < len(lines) and lines[i].strip().startswith("|"):
-            block.append(lines[i])
-            i += 1
-        if len(block) < 2:
-            out.extend(block)
-            continue
-        header = split_md_row(block[0])
-        has_sep = is_md_sep(block[1])
-        rcols = {k for k, h in enumerate(header) if marker and marker in h}
-        if not rcols:
-            out.extend(block)
-            continue
-        out.extend(block[:2] if has_sep else block[:1])
-        body = block[2:] if has_sep else block[1:]
-        for ln in body:
-            cells = split_md_row(ln)
-            redacted = ["（已隔离）" if k in rcols else c for k, c in enumerate(cells)]
-            out.append("| " + " | ".join(redacted) + " |")
-    return "\n".join(out)
+    for start, end in reversed(list(md_table_ranges(lines))):
+        lines[start:end] = _filter_table_block(
+            lines[start:end], (0, ""), None, 0, marker, True, frozenset(), ()
+        )
+    return "\n".join(lines)
 
 
 def _filter_table_block(
@@ -685,31 +880,17 @@ def filter_scene_tables(
     - redact_marker：表头含此标记的列一律替换为“（已隔离）”；
     - pin_ids：仅匹配表头确定的主 ID 列，防止描述/回收列提及他号造成误选。
     """
+    text = _map_quoted_blocks(text, lambda inner: filter_scene_tables(
+        inner, current, back=back, forward=forward, redact_marker=redact_marker,
+        keep_unindexed=keep_unindexed, pin_ids=pin_ids, col_keys=col_keys,
+    ))
     cur = scene_sort_key(current)
     lines = text.splitlines()
-    out: list[str] = []
-    i = 0
-    in_fence = False
-    while i < len(lines):
-        if re.match(r"^\s*```", lines[i]):
-            in_fence = not in_fence
-            out.append(lines[i])
-            i += 1
-            continue
-        if in_fence or not lines[i].strip().startswith("|"):
-            out.append(lines[i])
-            i += 1
-            continue
-        block: list[str] = []
-        while i < len(lines) and lines[i].strip().startswith("|"):
-            block.append(lines[i])
-            i += 1
-        out.extend(
-            _filter_table_block(
-                block, cur, back, forward, redact_marker, keep_unindexed, pin_ids, col_keys
-            )
+    for start, end in reversed(list(md_table_ranges(lines))):
+        lines[start:end] = _filter_table_block(
+            lines[start:end], cur, back, forward, redact_marker, keep_unindexed, pin_ids, col_keys
         )
-    return "\n".join(out)
+    return "\n".join(lines)
 
 
 _LIST_ITEM_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.、)])\s")
@@ -728,34 +909,28 @@ def drop_isolated_sections(text: str, marker: str = ISOLATE_MARK) -> str:
     out: list[str] = []
     skip_level: int | None = None
     item_indent: int | None = None
-    in_fence = False
-    for line in text.splitlines():
-        if re.match(r"^\s*```", line):
-            in_fence = not in_fence
+    text = _map_quoted_blocks(text, lambda inner: drop_isolated_sections(inner, marker))
+    lines = text.splitlines()
+    fenced = fenced_line_numbers(lines)
+    table_lines = {i for start, end in md_table_ranges(lines) for i in range(start, end)}
+    for i, line in enumerate(lines):
+        if item_indent is not None:
+            if not line.strip() or _indent_width(line) > item_indent:
+                continue
             item_indent = None
-            if skip_level is None:
-                out.append(line)
-            continue
-        if not in_fence:
-            m = re.match(r"^(#{1,6})\s", line)
+        if i not in fenced:
+            m = MD_HEADING_RE.match(line)
             if m:
-                item_indent = None
-                lvl = len(m.group(1))
-                if skip_level is not None and lvl <= skip_level:
+                level = len(m[1])
+                if skip_level is not None and level <= skip_level:
                     skip_level = None
                 if skip_level is None and marker in line:
-                    skip_level = lvl
-                    continue
-            elif skip_level is None:
-                if item_indent is not None:
-                    if line.strip() and _indent_width(line) > item_indent:
-                        continue
-                    item_indent = None
-                if marker in line and not line.lstrip().startswith("|"):
-                    lm = _LIST_ITEM_RE.match(line)
-                    if lm:
-                        item_indent = len(lm.group(1))
-                    continue
+                    skip_level = level
+            elif skip_level is None and marker in line and i not in table_lines and not _QUOTE_PREFIX.match(line):
+                item = _LIST_ITEM_RE.match(line)
+                if item:
+                    item_indent = len(item[1])
+                continue
         if skip_level is None:
             out.append(line)
     return "\n".join(out)
@@ -775,16 +950,13 @@ def has_meaningful_body(text: str) -> bool:
 def demote_headings(text: str, by: int = 2) -> str:
     """将 Markdown 标题整体降级，避开代码块内的 `#` 注释与行内 `#` 字符。"""
     out: list[str] = []
-    in_fence = False
-    for line in text.splitlines():
-        if re.match(r"^\s*```", line):
-            in_fence = not in_fence
-            out.append(line)
-            continue
-        if not in_fence:
+    lines = text.splitlines()
+    fenced = fenced_line_numbers(lines)
+    for i, line in enumerate(lines):
+        if i not in fenced:
             line = re.sub(
-                r"^(#{1,6})(?=\s)",
-                lambda m: "#" * min(6, len(m.group(1)) + by),
+                r"^( {0,3})(#{1,6})(?=[ \t]|$)",
+                lambda m: m[1] + "#" * min(6, len(m[2]) + by),
                 line,
             )
         out.append(line)

@@ -6,11 +6,11 @@
 
 ## 一、输入与前置备份说明
 - **阅读材料**：
-  1. `{ROOT}/07_packets/{SCENE}_review.md`（内含规范与当前待改草稿）
-  2. `{ROOT}/05_reviews/{SCENE}_r{ROUND}_continuity.md`
-  3. `{ROOT}/05_reviews/{SCENE}_r{ROUND}_style.md`
-  4. `{ROOT}/05_reviews/{SCENE}_r{ROUND}_aiflavor.md`
-  5. `{ROOT}/05_reviews/{SCENE}_r{ROUND}_lens.md`
+  1. `{REVIEW_PACKET}`（内含规范与当前待改草稿）
+  2. `{REVIEW_REPORT_DIR}/{SCENE}_r{ROUND}_continuity.md`
+  3. `{REVIEW_REPORT_DIR}/{SCENE}_r{ROUND}_style.md`
+  4. `{REVIEW_REPORT_DIR}/{SCENE}_r{ROUND}_aiflavor.md`
+  5. `{REVIEW_REPORT_DIR}/{SCENE}_r{ROUND}_lens.md`
 - **备份说明**：第 `{ROUND}` 轮修订前的原稿备份 `{ROOT}/03_drafts/{SCENE}.r{ROUND}.md` 已由调度脚本 `snapshot.py` 提前生成，**你无需自行复制备份文件**，直接对 `{ROOT}/03_drafts/{SCENE}.md` 执行外科手术式修改即可。
 
 ---

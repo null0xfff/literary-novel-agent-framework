@@ -5,8 +5,8 @@
 ---
 
 ## 一、输入与输出
-- **唯一输入**：`{ROOT}/07_packets/{SCENE}_review.md`
-- **唯一输出**：`{ROOT}/05_reviews/{SCENE}_r{ROUND}_{ROLE}.md`
+- **唯一输入**：`{REVIEW_PACKET}`
+- **唯一输出**：`{REVIEW_REPORT}`
   - 你与另外 3 位审稿人彼此完全隔离；请严格围绕本职责范围独立判断，不要替别的审稿人操心。
 
 ---
@@ -23,11 +23,13 @@
 
 ## 三、输出文档格式模板
 
+在结论行单独填写 `PASS` 或 `REVISE`。存在任何一项 `MUST_FIX` 时填写 `REVISE`，理由写入摘要及对应条目。
+
 ```markdown
 # {SCENE} 审稿单（角色：{ROLE} | 轮次：r{ROUND}）
 
 - **草稿版本**：`{DRAFT_SHA}`
-- **结论**：`PASS` 或 `REVISE`（只要存在 1 条及以上 `MUST_FIX` 必须给 `REVISE`）
+- **结论**：`在此填写结论`
 - **摘要**：一两句话概括本场在当前维度下的核心表现与主要问题。
 
 ## MUST_FIX

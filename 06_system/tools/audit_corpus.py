@@ -33,7 +33,12 @@ import _common  # noqa: E402
 import check_copy  # noqa: E402
 
 SENT_RE = re.compile(r"[^。！？…\r\n]+(?:[。！？…]+[”’」』]?)?")
-TAG_RE = re.compile(r"^[\u4e00-\u9fff]{1,4}(?:说|问|道|答|喊|笑)了?(?:一声|一句)?[。！？]?$")
+TAG_RE = re.compile(
+    r"^(?:[\u4e00-\u9fff]{1,4}(?:说道|问道|答道|喊道|叫道|说|问|答|喊|笑)"
+    r"|(?:他|她|我|你|您|(?![他她我你您谁这那一不未没])[\u4e00-\u9fff]{1,3})"
+    r"(?:低声|轻声|沉声)?(?<!知)道)"
+    r"了?(?:一声|一句)?[。！？]?$"
+)
 CLOSE_QUOTES = ("”", "」", "』", "’")
 OPEN_QUOTES = ("“", "「", "『", "‘")
 KNOWN_REVIEW_RULES = (
@@ -208,17 +213,19 @@ def compute_metrics(text: str, line_id: str, rules: dict[str, Any]) -> dict[str,
     }
 
 
-def load_calibrations(cfg: dict[str, Any], rules: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def load_calibrations(cfg: dict[str, Any], rules: dict[str, Any], documents=None) -> dict[str, dict[str, Any]]:
     cal_dir = _common.BIBLE / "calibration"
     baselines: dict[str, dict[str, Any]] = {}
     if not cal_dir.exists():
         return baselines
     grouped: dict[str, list[str]] = {}
-    for p in sorted(cal_dir.glob("*.md")):
+    files = sorted(cal_dir.glob("*.md")) if documents is None else sorted(p for p in documents if p.parent == cal_dir)
+    for p in files:
         if p.name == "README.md" or _common.is_derivative(p):
             continue
         lid = p.stem.split("_", 1)[0]
-        grouped.setdefault(lid, []).append(strip_body(p.read_text(encoding="utf-8-sig")))
+        raw = p.read_text(encoding="utf-8-sig") if documents is None else documents[p]
+        grouped.setdefault(lid, []).append(strip_body(raw))
     for lid, texts in grouped.items():
         if texts:
             baselines[lid] = compute_metrics("\n\n".join(texts), lid, rules)
@@ -226,7 +233,7 @@ def load_calibrations(cfg: dict[str, Any], rules: dict[str, Any]) -> dict[str, d
 
 
 def scan_fatigue(
-    drafts: list[tuple[str, Path]], rules: dict[str, Any], extra_tags: list[str]
+    drafts: list[tuple[str, Path]], rules: dict[str, Any], extra_tags: list[str], documents=None
 ) -> list[dict[str, Any]]:
     rhythm = rules.get("rhythm_gate", {})
     win = int(rhythm.get("fatigue_window", 6))
@@ -280,7 +287,8 @@ def scan_fatigue(
         hits_per_scene: list[int] = []
         hit_scenes: list[str] = []
         for scode, path in drafts:
-            txt = strip_body(path.read_text(encoding="utf-8-sig"))
+            raw = path.read_text(encoding="utf-8-sig") if documents is None else documents[path]
+            txt = strip_body(raw)
             c = len(rx.findall(txt))
             hits_per_scene.append(c)
             if c > 0:
@@ -401,12 +409,27 @@ def _gate_path(scene_code: str) -> Path:
     return _common.REVIEWS / f"{scene_code}_gate.json"
 
 
-def _overlap_item_sha(src: str, snips: list[str]) -> str:
-    payload = src + "\0" + "\0".join(sorted(snips))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+def _review_evidence(items: list[dict[str, Any]]) -> dict[str, str]:
+    grouped: dict[str, list[str]] = {}
+    for item in items:
+        if isinstance(item, dict) and item.get("rule") in KNOWN_REVIEW_RULES and isinstance(item.get("message"), str):
+            grouped.setdefault(item["rule"], []).append(item["message"])
+    return {
+        rule: hashlib.sha256(json.dumps(sorted(messages), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        for rule, messages in grouped.items()
+    }
 
 
 def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
+    if not _common.SCENE_CODE_RE.fullmatch(scene_code):
+        print(f"错误：无效场次 {scene_code}", file=sys.stderr)
+        return 3
+    # 同场的读取、豁免合并和写回必须串行。不同场次使用各自的锁。
+    with _common.file_lock(_common.REVIEWS / f".{scene_code}_gate_lock.tmp"):
+        return _evaluate_gate_locked(scene_code, ack_args)
+
+
+def _evaluate_gate_locked(scene_code: str, ack_args: list[str]) -> int:
     cfg = _common.load_config()
     rules = _common.load_rules()
     draft_path = _common.DRAFTS / f"{scene_code}.md"
@@ -414,25 +437,27 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
         print(f"错误：找不到待门禁验收草稿 `{draft_path}`", file=sys.stderr)
         return 3
 
-    text = draft_path.read_text(encoding="utf-8-sig")
-    current_sha = _common.draft_sha256(draft_path)
-    context_sha = _common.gate_context_sha(scene_code, cfg=cfg, rules=rules)
-    line_id = get_scene_line(scene_code)
+    context = _common.GateContext(rules)
+    if draft_path not in context.documents:
+        print(f"错误：无效的正式草稿场次 {scene_code}", file=sys.stderr)
+        return 3
+    scene_code = context.codes_by_path[draft_path]
+    text = context.documents[draft_path]
+    current_sha = context.draft_shas[scene_code]
+    overlaps = context.copy_index.overlaps(draft_path)
+    context_sha = context.sha(scene_code, overlaps)
+    line_id = context.lines.get(scene_code, "?")
     metrics = compute_metrics(text, line_id, rules)
     hard_errs = check_hard_violations(text, line_id, rules)
 
     all_d = [
-        (c, p)
-        for c, p in collect_drafts()
-        if _common.scene_sort_key(c) <= _common.scene_sort_key(scene_code)
+        (c, _common.DRAFTS / f"{c}.md")
+        for c in context.drafts[:context.positions[scene_code] + 1]
     ]
-    if not any(c == scene_code for c, _ in all_d):
-        all_d.append((scene_code, draft_path))
-        all_d.sort(key=lambda x: _common.scene_sort_key(x[0]))
 
     review_items: list[dict[str, Any]] = []
     rhythm = rules.get("rhythm_gate", {})
-    baselines = load_calibrations(cfg, rules)
+    baselines = load_calibrations(cfg, rules, context.documents)
 
     # 1. 句长漂移与短句比例
     base = baselines.get(line_id)
@@ -461,7 +486,7 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
     win_close = int(rhythm.get("consecutive_closing_repeat_window", 2))
     if metrics["closing_bucket"] != "其他" and len(all_d) >= win_close:
         tail_buckets = [
-            compute_metrics(p.read_text(encoding="utf-8-sig"), get_scene_line(c), rules)["closing_bucket"]
+            compute_metrics(context.documents[p], context.lines.get(c, "?"), rules)["closing_bucket"]
             for c, p in all_d[-win_close:]
         ]
         if all(b == metrics["closing_bucket"] for b in tail_buckets):
@@ -477,7 +502,7 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
     d_max = int(rhythm.get("consecutive_simile_drought_max", 4))
     if len(all_d) >= d_max:
         tail_similes = [
-            compute_metrics(p.read_text(encoding="utf-8-sig"), get_scene_line(c), rules)["similes"]
+            compute_metrics(context.documents[p], context.lines.get(c, "?"), rules)["similes"]
             for c, p in all_d[-d_max:]
         ]
         if all(s == 0 for s in tail_similes):
@@ -490,7 +515,7 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
             )
 
     # 4. 滑动窗口疲劳检查
-    fatigue_list = scan_fatigue(all_d, rules, [])
+    fatigue_list = scan_fatigue(all_d, rules, [], context.documents)
     for f in fatigue_list:
         if f["fatigued"] and scene_code in f["scenes"]:
             review_items.append(
@@ -503,10 +528,10 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
 
     # 5. 开段套路连续检查
     op_max = int(rhythm.get("consecutive_opening_stereotype_max", 3))
-    same_line_drafts = [(c, p) for c, p in all_d if get_scene_line(c) == line_id]
+    same_line_drafts = [(c, p) for c, p in all_d if context.lines.get(c, "?") == line_id]
     if metrics["opening_stereotype"] and len(same_line_drafts) >= op_max:
         tail_op = [
-            compute_metrics(p.read_text(encoding="utf-8-sig"), line_id, rules)["opening_stereotype"]
+            compute_metrics(context.documents[p], line_id, rules)["opening_stereotype"]
             for _, p in same_line_drafts[-op_max:]
         ]
         if all(tail_op):
@@ -519,19 +544,22 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
             )
 
     # 6. 按来源细分的查重复查（#15：每碰撞来源独立记录与指纹绑定，旧豁免不会自动覆盖新重合）
-    overlaps = check_copy.find_copy_overlaps(draft_path)
     for src, snips in overlaps:
-        item_sha = _overlap_item_sha(src, snips)
+        item_sha = check_copy.overlap_sha(src, snips)
         review_items.append(
             {
                 "rule": f"copy_overlap:{src}",
                 "source": src,
                 "snippets": snips[:5],
                 "item_sha": item_sha,
-                "message": f"与 {src} 存在 {len(snips)} 处非白名单连续重合片段（例：『{snips[0]}』）",
+                "message": f"与 {src} 存在 {len(snips)} 个不同的非白名单重合字串（例：『{snips[0]}』）",
             }
         )
 
+    evidence = _review_evidence(review_items)
+    for item in review_items:
+        if item["rule"] in evidence:
+            item["item_sha"] = evidence[item["rule"]]
     triggered_map = {item["rule"]: item for item in review_items}
     triggered_overlaps = [rk for rk in triggered_map if rk.startswith("copy_overlap:")]
 
@@ -543,12 +571,15 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
         try:
             prev = json.loads(gpath.read_text(encoding="utf-8-sig"))
             if prev.get("draft_sha") == current_sha and isinstance(prev.get("waivers"), dict):
+                prior_evidence = _review_evidence(prev.get("reviews", []))
                 for wk, wv in prev["waivers"].items():
                     if not isinstance(wv, dict):
                         continue
                     item = triggered_map.get(wk)
-                    if item is not None and wv.get("item_sha", "") == item.get("item_sha", ""):
-                        active_waivers[wk] = wv
+                    # 旧版非查重豁免未记录 item_sha，可由该轮的完整触发明细恢复。
+                    approved_sha = wv.get("item_sha") or prior_evidence.get(wk)
+                    if item is not None and approved_sha == item["item_sha"]:
+                        active_waivers[wk] = {**wv, "item_sha": approved_sha}
         except Exception:
             pass
 
@@ -634,6 +665,7 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
         "run_at": now_iso,
         "draft_sha": current_sha,
         "context_sha": context_sha,
+        "context_version": _common.GATE_CONTEXT_VERSION,
         "result": result_code,
         "metrics": {
             "chars": metrics["chars"],
@@ -648,7 +680,7 @@ def evaluate_gate(scene_code: str, ack_args: list[str]) -> int:
         "waivers": active_waivers,
     }
     _common.REVIEWS.mkdir(parents=True, exist_ok=True)
-    gpath.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _common.atomic_write_text(gpath, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
     print(
         f"=== 门禁验收（Gate）：{scene_code} | {line_id}线 | {metrics['chars']} 字 | "
@@ -749,7 +781,7 @@ def main() -> int:
         if args.gate:
             return evaluate_gate(args.gate, args.ack)
         return run_overview(args.scene, args.tag)
-    except _common.ConfigError as exc:
+    except (_common.ConfigError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 3
 
