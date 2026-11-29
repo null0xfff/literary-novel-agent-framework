@@ -9,7 +9,6 @@
 """
 from __future__ import annotations
 
-import argparse
 import re
 import sys
 from pathlib import Path
@@ -33,6 +32,7 @@ REQUIRED_SCENE_KEYS = (
     "status",
 )
 REVIEW_ROLES = ("continuity", "style", "aiflavor", "lens")
+RESOLVED_STATUS_RE = re.compile(r"^(?:已收束|已回收|resolved|done)(?:\s*[\(（].*[\)）])?$", re.I)
 
 
 def count_unfilled_markers(folder: Path, exclude_names: set[str]) -> list[tuple[str, int]]:
@@ -42,7 +42,7 @@ def count_unfilled_markers(folder: Path, exclude_names: set[str]) -> list[tuple[
     for md in sorted(folder.rglob("*.md")):
         if md.name in exclude_names or _common.is_derivative(md):
             continue
-        cleaned = _common.strip_comments(md.read_text(encoding="utf-8"))
+        cleaned = _common.strip_comments(md.read_text(encoding="utf-8-sig"))
         cnt = sum(1 for line in cleaned.splitlines() if "【" in line)
         if cnt:
             results.append((str(md.relative_to(_common.ROOT)).replace("\\", "/"), cnt))
@@ -54,7 +54,7 @@ def count_table_pending(md_path: Path, ignore_keyword: str = "示例") -> tuple[
         return (0, 0)
     total = 0
     pending = 0
-    for line in md_path.read_text(encoding="utf-8").splitlines():
+    for line in md_path.read_text(encoding="utf-8-sig").splitlines():
         s = line.strip()
         if not s.startswith("|") or _common.is_md_sep(s) or ("状态" in s and "ID" in s):
             continue
@@ -67,12 +67,11 @@ def count_table_pending(md_path: Path, ignore_keyword: str = "示例") -> tuple[
 
 
 def count_cjk_words(path: Path) -> int:
-    text = _common.strip_frontmatter(_common.strip_comments(path.read_text(encoding="utf-8")))
-    return len(re.sub(r"\s+", "", text))
+    return _common.count_prose_chars(path.read_text(encoding="utf-8-sig"))
 
 
-def get_gate_status(scene_code: str) -> str:
-    return _common.gate_status(scene_code)
+def get_gate_status(scene_code: str, cfg: dict | None = None, rules: dict | None = None) -> str:
+    return _common.gate_status(scene_code, cfg=cfg, rules=rules)
 
 
 def sync_roster() -> int:
@@ -80,7 +79,7 @@ def sync_roster() -> int:
     if not roster_path.exists():
         print(f"错误：找不到 `{roster_path}`", file=sys.stderr)
         return 3
-    lines = roster_path.read_text(encoding="utf-8").splitlines()
+    lines = roster_path.read_text(encoding="utf-8-sig").splitlines()
     new_lines: list[str] = []
     updated = 0
     count_col: int | None = None
@@ -112,8 +111,13 @@ def sync_roster() -> int:
 
 
 def run_doctor() -> int:
-    cfg = _common.load_config()
     issues: list[str] = []
+    try:
+        cfg = _common.load_config()
+        rules = _common.load_rules()
+    except _common.ConfigError as exc:
+        print(f"DOCTOR FAIL：\n  1. [配置文件错误] {exc}")
+        return 1
 
     # 1. 全项目 Markdown 表格列数一致性检查
     for folder in (_common.BIBLE, _common.OUTLINE, _common.STATE):
@@ -122,9 +126,9 @@ def run_doctor() -> int:
         for md in sorted(folder.rglob("*.md")):
             if _common.is_derivative(md) or md.name == "_TEMPLATE.md":
                 continue
-            raw = _common.strip_comments(md.read_text(encoding="utf-8"))
+            raw = _common.strip_comments(md.read_text(encoding="utf-8-sig"))
             rel = str(md.relative_to(_common.ROOT)).replace("\\", "/")
-            for start_ln, header, rows in _common.parse_md_tables(raw):
+            for _, header, rows in _common.parse_md_tables(raw):
                 exp = len(header)
                 for row_ln, cells in rows:
                     if len(cells) != exp:
@@ -135,7 +139,7 @@ def run_doctor() -> int:
     # 2. threads.md 隔离列检查
     threads_path = _common.OUTLINE / "threads.md"
     if threads_path.exists():
-        th_raw = _common.strip_comments(threads_path.read_text(encoding="utf-8"))
+        th_raw = _common.strip_comments(threads_path.read_text(encoding="utf-8-sig"))
         th_tables = _common.parse_md_tables(th_raw)
         if th_tables:
             if not any(_common.ISOLATE_MARK in h for _, header, _ in th_tables for h in header):
@@ -143,29 +147,10 @@ def run_doctor() -> int:
                     f"[伏笔表缺少隔离列] 01_outline/threads.md 表头未包含 `{_common.ISOLATE_MARK}` 列（存在向写手泄露回收方式风险）"
                 )
 
-    # 3. world_timeline.md 幕后行标注检查
-    tl_path = _common.OUTLINE / "world_timeline.md"
-    if tl_path.exists():
-        tl_raw = _common.strip_comments(tl_path.read_text(encoding="utf-8"))
-        for _, header, rows in _common.parse_md_tables(tl_raw):
-            scol = next((i for i, h in enumerate(header) if "场次" in h), None)
-            if scol is None:
-                continue
-            for row_ln, cells in rows:
-                if scol >= len(cells):
-                    continue
-                cell = cells[scol]
-                if "【" in "".join(cells):
-                    continue
-                if "幕后" in cell and not _common.SCENE_IN_CELL.search(cell):
-                    issues.append(
-                        f"[时间线幕后行缺场次标注] 01_outline/world_timeline.md:{row_ln} 的 `{cell}` 缺少 `幕后@Sxx` 标注，会被隔离丢弃"
-                    )
-
-    # 4. 账本“近期尾锚”条目数量检查（<= 5）
+    # 3. 账本“近期尾锚”条目数量检查（<= 5）
     ledger_path = _common.STATE / "ledger.md"
     if ledger_path.exists():
-        l_raw = _common.strip_comments(ledger_path.read_text(encoding="utf-8"))
+        l_raw = _common.strip_comments(ledger_path.read_text(encoding="utf-8-sig"))
         m = re.search(r"##\s+四、[^\n]*\n(.*?)(?=\n##\s+|\Z)", l_raw, flags=re.S)
         if m:
             bullets = [ln for ln in m.group(1).splitlines() if re.match(r"^\s*[-*]\s+\S", ln)]
@@ -174,17 +159,50 @@ def run_doctor() -> int:
                     f"[账本热区超限] 02_state/ledger.md 近期场次尾锚当前有 {len(bullets)} 条（建议 <= 5 条，请归档至冷区）"
                 )
 
-    # 5. 场景卡、透镜矩阵、角色、灵感、伏笔与完成态交叉校验
+    # 4. 场景卡、透镜矩阵、时间线、角色、灵感、伏笔与完成态交叉校验
     cards = _common.iter_scene_cards()
-    card_map = {sc: (path, meta) for sc, path, meta in cards}
+    card_map_upper = {sc.upper(): (sc, path, meta) for sc, path, meta in cards}
     valid_lines = set(cfg.get("lines", {}).keys())
     lead_enabled = bool(cfg.get("features", {}).get("intensity_lead_gate", True))
 
-    # 读取透镜矩阵中的场次集合
+    # 4.1 时间线校验（#20：检查幕后缺少场号、以及引用的场号是否真实存在）
+    tl_path = _common.OUTLINE / "world_timeline.md"
+    if tl_path.exists():
+        tl_raw = _common.strip_comments(tl_path.read_text(encoding="utf-8-sig"))
+        for _, header, rows in _common.parse_md_tables(tl_raw):
+            scol = next((i for i, h in enumerate(header) if "场次" in h), None)
+            if scol is None:
+                continue
+            for row_ln, cells in rows:
+                if scol >= len(cells):
+                    continue
+                row_txt = " ".join(cells)
+                if not cards and "【" in row_txt:
+                    continue
+                if cards and "【" in row_txt:
+                    issues.append(f"[时间线残留占位符] 01_outline/world_timeline.md:{row_ln} 仍含未填充占位符 `【`")
+                cell = cells[scol]
+                refs = _common.SCENE_IN_CELL.findall(cell)
+                if "幕后" in cell and not refs:
+                    issues.append(
+                        f"[时间线幕后行缺场次标注] 01_outline/world_timeline.md:{row_ln} 的 `{cell}` 缺少 `幕后@Sxx` 标注，会被隔离丢弃"
+                    )
+                elif cards and not refs:
+                    issues.append(
+                        f"[时间线行缺场次标注] 01_outline/world_timeline.md:{row_ln} 的 `{cell}` 不含有效场次编号"
+                    )
+                elif cards:
+                    for ref in refs:
+                        if ref.upper() not in card_map_upper:
+                            issues.append(
+                                f"[时间线引用无效场次] 01_outline/world_timeline.md:{row_ln} 引用了不存在的场次 `{ref}`"
+                            )
+
+    # 4.2 透镜矩阵校验（#19：复用 _common.resolve_lens_path，文件缺失在已有场景卡时必须报出）
     lens_scenes: set[str] = set()
-    lens_path = _common.BIBLE / "core_lens.md"
-    if lens_path.exists():
-        l_raw = _common.strip_comments(lens_path.read_text(encoding="utf-8"))
+    lens_path = _common.resolve_lens_path()
+    if lens_path is not None:
+        l_raw = _common.strip_comments(lens_path.read_text(encoding="utf-8-sig"))
         for _, header, rows in _common.parse_md_tables(l_raw):
             scol = next((i for i, h in enumerate(header) if "场次" in h), None)
             if scol is None:
@@ -194,30 +212,35 @@ def run_doctor() -> int:
                     m = _common.SCENE_IN_CELL.search(cells[scol])
                     if m:
                         lens_scenes.add(m.group(0).upper())
+    elif cards:
+        issues.append("[缺失核心透镜文件] 找不到 `00_bible/core_lens.md`（或兼容文件 `00_bible/gaze_matrix.md`）")
 
-    # 读取 sparks_inbox 中的 SPK-XX 集合与已使用状态
+    # 4.3 灵感收件箱
     spark_ids_defined: set[str] = set()
     sp_path = _common.BIBLE / "sparks_inbox.md"
     if sp_path.exists():
-        sp_raw = _common.strip_comments(sp_path.read_text(encoding="utf-8"))
-        for _, _, rows in _common.parse_md_tables(sp_raw):
+        sp_raw = _common.strip_comments(sp_path.read_text(encoding="utf-8-sig"))
+        for _, header, rows in _common.parse_md_tables(sp_raw):
+            id_col = _common._find_id_col(header)
             for row_ln, cells in rows:
                 if not cells or "示例" in "".join(cells):
                     continue
-                sid = cells[0].strip("`").strip()
-                if sid:
-                    spark_ids_defined.add(sid)
+                if id_col < len(cells):
+                    sid = cells[id_col].strip("`").strip()
+                    if sid:
+                        spark_ids_defined.add(sid.upper())
                 status_cell = cells[-1]
                 m_used = re.search(r"已使用\((S\d+[a-zA-Z]*)\)", status_cell, re.I)
                 if m_used and cards:
                     ref_sc = m_used.group(1)
-                    if ref_sc not in card_map or card_map[ref_sc][1].get("status", "").lower() != "done":
+                    entry = card_map_upper.get(ref_sc.upper())
+                    if entry is None or entry[2].get("status", "").lower() != "done":
                         issues.append(
-                            f"[灵感状态失配] 00_bible/sparks_inbox.md:{row_ln} `{sid}` 标记为已使用({ref_sc})，但该场次不存在或未完成"
+                            f"[灵感状态失配] 00_bible/sparks_inbox.md:{row_ln} `{cells[0].strip('`')}` 标记为已使用({ref_sc})，但该场次不存在或未完成"
                         )
 
     if cards:
-        for sc, cpath, meta in cards:
+        for sc, _, meta in cards:
             missing_keys = [k for k in REQUIRED_SCENE_KEYS if k not in meta or meta[k] == ""]
             if missing_keys:
                 issues.append(f"[场景卡缺字段] 01_outline/scenes/{sc}.md 缺少必填字段：{', '.join(missing_keys)}")
@@ -234,10 +257,10 @@ def run_doctor() -> int:
             for ch in _common.split_codes(meta.get("characters_present", "")):
                 if not (_common.BIBLE / "characters" / f"{ch}.md").exists():
                     issues.append(f"[缺失角色卡] {sc}.md 引用角色 `{ch}`，但 00_bible/characters/{ch}.md 不存在")
-            if lens_path.exists() and sc.upper() not in lens_scenes:
-                issues.append(f"[缺失透镜行] {sc}.md 在 00_bible/core_lens.md 矩阵中无对应行")
+            if lens_path is not None and sc.upper() not in lens_scenes:
+                issues.append(f"[缺失透镜行] {sc}.md 在 `{lens_path.name}` 矩阵中无对应行")
             for spk in _common.split_codes(meta.get("spark_ids", "")):
-                if spk not in spark_ids_defined:
+                if spk.upper() not in spark_ids_defined:
                     issues.append(f"[无效灵感ID] {sc}.md 引用 `{spk}`，但 00_bible/sparks_inbox.md 中不存在")
 
             if meta.get("status", "").lower() == "done":
@@ -248,41 +271,63 @@ def run_doctor() -> int:
                 for role in REVIEW_ROLES:
                     if not (_common.REVIEWS / f"{sc}_r1_{role}.md").exists():
                         issues.append(f"[完成态缺审稿单] {sc} 标记 done，但 05_reviews/{sc}_r1_{role}.md 缺失")
-                gs = get_gate_status(sc)
+                gs = get_gate_status(sc, cfg=cfg, rules=rules)
                 if gs not in {"PASS", "WAIVED"}:
                     issues.append(f"[完成态门禁异常] {sc} 标记 done，但门禁状态为 `{gs}`（需 PASS 或 WAIVED）")
                 intensity = _common.parse_intensity(meta.get("intensity")) or 0
                 if intensity >= 2 and lead_enabled and not (_common.REVIEWS / f"{sc}_lead.md").exists():
                     issues.append(f"[重场缺主编审录] {sc} intensity={intensity} 且标记 done，但 05_reviews/{sc}_lead.md 缺失")
 
-        # 伏笔表场次引用 & 全书完成时 must_resolve 检查
+        # 4.4 伏笔表场次引用、占位符与全书完成时 must_resolve 严格校验（#18）
         all_done = all(m.get("status", "").lower() == "done" for _, _, m in cards)
         if threads_path.exists():
-            th_raw = _common.strip_comments(threads_path.read_text(encoding="utf-8"))
+            th_raw = _common.strip_comments(threads_path.read_text(encoding="utf-8-sig"))
             for _, header, rows in _common.parse_md_tables(th_raw):
+                id_col = _common._find_id_col(header)
+                strategy_col = next((i for i, h in enumerate(header) if "策略" in h), None)
+                status_col = next((i for i, h in enumerate(header) if "状态" in h), len(header) - 1)
                 for row_ln, cells in rows:
+                    if not cells:
+                        continue
+                    tid = cells[id_col].strip("`").strip() if id_col < len(cells) else f"row#{row_ln}"
+                    if "示例" in tid:
+                        continue
                     row_txt = " ".join(cells)
                     if "【" in row_txt:
-                        continue
+                        issues.append(
+                            f"[伏笔表残留占位符] 01_outline/threads.md:{row_ln} `{tid}` 含有未填充占位符 `【`"
+                        )
                     for ref in _common.SCENE_IN_CELL.findall(row_txt):
-                        if ref not in card_map:
+                        if ref.upper() not in card_map_upper:
                             issues.append(
                                 f"[伏笔表引用无效场次] 01_outline/threads.md:{row_ln} 引用了不存在的场次 `{ref}`"
                             )
-                    if all_done and "must_resolve" in row_txt:
-                        status_cell = cells[-1] if cells else ""
-                        if not any(tok in status_cell for tok in ("已收束", "resolved", "done", "已回收")):
+                    strategy = ""
+                    if strategy_col is not None and strategy_col < len(cells):
+                        strategy = cells[strategy_col].strip("`").strip()
+                    elif "must_resolve" in row_txt:
+                        strategy = "must_resolve"
+                    elif "intentionally_open" in row_txt:
+                        strategy = "intentionally_open"
+
+                    if strategy_col is not None and strategy not in {"must_resolve", "intentionally_open"}:
+                        issues.append(
+                            f"[伏笔策略不规范] 01_outline/threads.md:{row_ln} `{tid}` 收束策略为 `{strategy}`（应为 must_resolve 或 intentionally_open）"
+                        )
+                    if all_done and strategy == "must_resolve":
+                        status_cell = cells[status_col].strip("`").strip() if status_col < len(cells) else ""
+                        if not RESOLVED_STATUS_RE.match(status_cell):
                             issues.append(
-                                f"[全书完结未收束伏笔] 01_outline/threads.md:{row_ln} `{cells[0]}` 为 must_resolve 但状态仍为 `{status_cell}`"
+                                f"[全书完结未收束伏笔] 01_outline/threads.md:{row_ln} `{tid}` 为 must_resolve 但状态仍为 `{status_cell}`"
                             )
 
-        # 角色卡揭示表场次引用检查
+        # 4.5 角色卡揭示表场次引用检查
         cdir = _common.BIBLE / "characters"
         if cdir.exists():
             for cf in sorted(cdir.glob("*.md")):
                 if cf.name in {"_ROSTER.md", "_TEMPLATE.md"} or _common.is_derivative(cf):
                     continue
-                craw = _common.strip_comments(cf.read_text(encoding="utf-8"))
+                craw = _common.strip_comments(cf.read_text(encoding="utf-8-sig"))
                 for _, header, rows in _common.parse_md_tables(craw):
                     scol = next((i for i, h in enumerate(header) if any(k in h for k in ("场次", "解锁"))), None)
                     if scol is None:
@@ -290,7 +335,7 @@ def run_doctor() -> int:
                     for row_ln, cells in rows:
                         if scol < len(cells) and "【" not in "".join(cells):
                             for ref in _common.SCENE_IN_CELL.findall(cells[scol]):
-                                if ref not in card_map:
+                                if ref.upper() not in card_map_upper:
                                     issues.append(
                                         f"[角色揭示表无效场次] 00_bible/characters/{cf.name}:{row_ln} 引用不存在的场次 `{ref}`"
                                     )
@@ -307,6 +352,7 @@ def run_doctor() -> int:
 
 def show_status() -> int:
     cfg = _common.load_config()
+    rules = _common.load_rules()
     title = cfg.get("title", "【未配置】")
     target_words = int(cfg.get("target_total_words", 0) or 0)
 
@@ -383,7 +429,7 @@ def show_status() -> int:
         words = count_cjk_words(draft) if draft.exists() else 0
         total_written_words += words
 
-        gate_st = get_gate_status(code)
+        gate_st = get_gate_status(code, cfg=cfg, rules=rules)
         has_summary = "Y" if (_common.SUMMARIES / f"{code}.md").exists() else "-"
         rev_cnt = (
             len(
@@ -411,16 +457,20 @@ def show_status() -> int:
 
 def main() -> int:
     _common.setup_stdout()
-    ap = argparse.ArgumentParser(description="Project progress overview, roster sync, and consistency doctor.")
+    ap = _common.FrameworkArgumentParser(description="Project progress overview, roster sync, and consistency doctor.")
     ap.add_argument("--doctor", action="store_true", help="Run full consistency audit across tables & scenes")
     ap.add_argument("--sync-roster", action="store_true", help="Refresh _ROSTER.md appearance counts idempotently")
     args = ap.parse_args()
 
-    if args.sync_roster:
-        return sync_roster()
-    if args.doctor:
-        return run_doctor()
-    return show_status()
+    try:
+        if args.sync_roster:
+            return sync_roster()
+        if args.doctor:
+            return run_doctor()
+        return show_status()
+    except _common.ConfigError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":

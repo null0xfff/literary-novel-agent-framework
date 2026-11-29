@@ -54,7 +54,7 @@ def create_snapshot(target: str, kind: str, round_num: int | None = None, force:
 
 def main() -> int:
     _common.setup_stdout()
-    ap = argparse.ArgumentParser(description="Create revision, pre-human, or calibration snapshot.")
+    ap = _common.FrameworkArgumentParser(description="Create revision, pre-human, or calibration snapshot.")
     ap.add_argument("target", help="Scene code (e.g. S01) or calibration stem (e.g. A_01)")
     ap.add_argument("--kind", choices=("revision", "human", "calibration"), required=True)
     ap.add_argument("--round", dest="round_num", type=int, help="Revision round number (for --kind revision)")

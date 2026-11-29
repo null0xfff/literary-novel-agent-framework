@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
 文学小说多 Agent 创作框架公共基础模块（_common.py）。
-提供项目根目录解析（支持 NOVEL_ROOT 环境变量）、场次排序、衍生文件过滤、
-统一隔离标记处理、配置与规则深合并、派生出场次数计算及 Markdown 表格解析。
+提供项目根目录解析（支持 NOVEL_ROOT 环境变量）、严格配置解析（支持 UTF-8 BOM）、
+校验型 frontmatter 剥离、衍生文件过滤、统一隔离标记处理（含普通表隔离列）、
+主 ID 精确匹配、统一单字句分句口径、门禁上下文指纹与退出码 3 参数解析器。
 仅依赖 Python 标准库。
 """
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
 import json
@@ -14,7 +16,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 ROOT = Path(os.environ.get("NOVEL_ROOT") or Path(__file__).resolve().parents[2]).resolve()
 BIBLE = ROOT / "00_bible"
@@ -31,6 +33,11 @@ SCENE_IN_CELL = re.compile(r"S\d+[a-zA-Z]*", re.I)
 # 衍生文件：修订备份 .r1.md、人工改稿前快照 .pre_human.md、校准稿 AI 原版 .ai.md
 DERIVATIVE_RE = re.compile(r"\.(?:r\d+|pre_human|ai)\.md$", re.I)
 ISOLATE_MARK = "写前隔离"
+
+_FM_BLOCK_RE = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", flags=re.S)
+_FM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:")
+SCENE_BREAK_LINE_RE = re.compile(r"^\s*(?:\*{3,}|\*\s+\*\s+\*|-{3,})\s*$")
+PROSE_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
 DEFAULT_SIMILE_RE = (
     r"(?:(?<![好图录画影肖偶想头佛塑雕不])像"
@@ -139,6 +146,18 @@ DEFAULT_LINTER_RULES: dict[str, Any] = {
 }
 
 
+class ConfigError(RuntimeError):
+    """配置文件存在但无法解析、类型不符或包含非法正则时抛出。"""
+
+
+class FrameworkArgumentParser(argparse.ArgumentParser):
+    """统一参数错误退出码为 3，避免与门禁待审核退出码 2 混淆。"""
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(3, f"{self.prog}: error: {message}\n")
+
+
 def setup_stdout() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -168,21 +187,47 @@ def strip_comments(text: str) -> str:
     return re.sub(r"<!--.*?-->", "", text, flags=re.S)
 
 
+def _is_valid_frontmatter_block(block: str) -> bool:
+    """仅当块内不含空行、至少含一行 ASCII `key:` 且每行均为键值或 `#` 注释时，才认定为元数据块。"""
+    lines = block.splitlines()
+    if not lines:
+        return False
+    has_kv = False
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            return False
+        if s.startswith("#"):
+            continue
+        if not _FM_KEY_RE.match(s):
+            return False
+        has_kv = True
+    return has_kv
+
+
 def strip_frontmatter(text: str) -> str:
-    return re.sub(r"^---\s*\r?\n.*?\r?\n---\s*", "", text, flags=re.S)
+    """只剥离通过校验的元数据块，避免把正文首行与中段的 `---` 分场符误吞。"""
+    clean = text.lstrip("\ufeff")
+    m = _FM_BLOCK_RE.match(clean)
+    if m and _is_valid_frontmatter_block(m.group(1)):
+        return clean[m.end() :]
+    return clean
 
 
 def parse_frontmatter(path: Path) -> tuple[dict[str, str], str]:
-    raw = path.read_text(encoding="utf-8")
-    m = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n?(.*)$", raw, flags=re.S)
+    raw = path.read_text(encoding="utf-8-sig")
+    m = _FM_BLOCK_RE.match(raw)
     meta: dict[str, str] = {}
     body = raw
-    if m:
+    if m and _is_valid_frontmatter_block(m.group(1)):
         for line in m.group(1).splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
             if ":" in line:
                 k, v = line.split(":", 1)
                 meta[k.strip()] = v.strip()
-        body = m.group(2)
+        body = raw[m.end() :]
     return meta, strip_comments(body).strip()
 
 
@@ -191,7 +236,7 @@ def split_codes(s: str) -> list[str]:
 
 
 def draft_sha256(path: Path) -> str:
-    raw = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    raw = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -201,36 +246,49 @@ def parse_intensity(value: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def load_gate(scene_code: str) -> dict[str, Any] | None:
-    gpath = REVIEWS / f"{scene_code}_gate.json"
-    if not gpath.exists():
-        return None
-    try:
-        data = json.loads(gpath.read_text(encoding="utf-8"))
-    except Exception:
-        return {"_error": True}
-    return data if isinstance(data, dict) else {"_error": True}
+def resolve_lens_path() -> Path | None:
+    """统一核心透镜矩阵路径解析：优先 `00_bible/core_lens.md`，兼容旧名 `gaze_matrix.md`。"""
+    primary = BIBLE / "core_lens.md"
+    if primary.exists():
+        return primary
+    legacy = BIBLE / "gaze_matrix.md"
+    if legacy.exists():
+        return legacy
+    return None
 
 
-def gate_status(scene_code: str) -> str:
-    """返回门禁状态：`-`（未运行）/ `ERR` / `STALE` / `HARD` / `REVIEW` / `WAIVED` / `PASS`。"""
-    data = load_gate(scene_code)
-    if data is None:
-        return "-"
-    if data.get("_error"):
-        return "ERR"
-    dpath = DRAFTS / f"{scene_code}.md"
-    if not dpath.exists() or data.get("draft_sha") != draft_sha256(dpath):
-        return "STALE"
-    try:
-        res = int(data.get("result", 1))
-    except (TypeError, ValueError):
-        return "ERR"
-    if res == 1:
-        return "HARD"
-    if res == 2:
-        return "REVIEW"
-    return "WAIVED" if data.get("waivers") else "PASS"
+def strip_prose_body(raw: str) -> str:
+    """剔除注释与经校验的元数据块，保留合法的 `---` / `***` 分场符与全部正文。"""
+    return strip_comments(strip_frontmatter(raw)).strip()
+
+
+def count_prose_chars(raw: str) -> int:
+    """统计剔除注释、元数据块与独立分场符后的有效正文字数（汉字/英数字）。"""
+    clean = strip_prose_body(raw)
+    body_lines = [ln for ln in clean.splitlines() if not SCENE_BREAK_LINE_RE.match(ln)]
+    return len(PROSE_CHAR_RE.findall("\n".join(body_lines)))
+
+
+def split_prose_sentences(raw: str) -> list[str]:
+    """
+    统一分句口径（供 audit_corpus 与 reconcile_canon 共用）：
+    - 剔除注释、元数据块与独立分场符；
+    - 按中文/英文句末标点与换行切分；
+    - 保留至少含 1 个正文字（汉字/英数字）的句子（包括单字句如“走。”），去除外围引号与空白。
+    """
+    clean = strip_prose_body(raw)
+    body_lines = [ln for ln in clean.splitlines() if not SCENE_BREAK_LINE_RE.match(ln)]
+    text = "\n".join(body_lines)
+    sents: list[str] = []
+    for piece in re.split(r"[。！？!?…\r\n]+", text):
+        trimmed = re.sub(r'^[\s“”‘’「」『』]+|[\s“”‘’「」『』]+$', "", piece.strip())
+        if trimmed and PROSE_CHAR_RE.search(trimmed):
+            sents.append(trimmed)
+    return sents
+
+
+def prose_char_len(sentence: str) -> int:
+    return len(re.sub(r"\s+", "", sentence))
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -244,30 +302,97 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
 
 
 def load_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
-    if path.exists():
+    """
+    严格读取 JSON 配置文件：
+    - 文件不存在时回退至 default；
+    - 文件存在但无法解析或顶层不是 JSON 对象时抛出 ConfigError（支持 UTF-8 BOM）。
+    """
+    if not path.exists():
+        return copy.deepcopy(default)
+    try:
+        raw_txt = path.read_text(encoding="utf-8-sig")
+        data = json.loads(raw_txt)
+    except Exception as exc:
+        raise ConfigError(f"配置文件 `{path}` 解析失败：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"配置文件 `{path}` 顶层必须是 JSON 对象（当前类型：{type(data).__name__}）")
+    return data
+
+
+def _validate_regex(pat: Any, ctx: str) -> None:
+    if not isinstance(pat, str):
+        raise ConfigError(f"{ctx} 必须是字符串正则")
+    if pat:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except Exception as exc:
-            print(f"警告：无法解析 {path.name}: {exc}", file=sys.stderr)
-    return copy.deepcopy(default)
+            re.compile(pat)
+        except re.error as exc:
+            raise ConfigError(f"{ctx} 正则编译失败 `{pat}`：{exc}") from exc
 
 
 def load_config() -> dict[str, Any]:
-    raw = load_json(BIBLE / "project_config.json", {})
-    # 对于 lines / parts 等业务字典，若用户在配置中已定义则直接覆盖，不混入默认 A 线
+    cfg_path = BIBLE / "project_config.json"
+    raw = load_json(cfg_path, {})
+    if "lines" in raw and not isinstance(raw["lines"], dict):
+        raise ConfigError(f"{cfg_path.name}: `lines` 必须是对象")
+    if "parts" in raw and not isinstance(raw["parts"], list):
+        raise ConfigError(f"{cfg_path.name}: `parts` 必须是数组")
+    if "calibration_scenes" in raw and not isinstance(raw["calibration_scenes"], list):
+        raise ConfigError(f"{cfg_path.name}: `calibration_scenes` 必须是数组")
+    if "calibration_approved" in raw and not isinstance(raw["calibration_approved"], bool):
+        raise ConfigError(f"{cfg_path.name}: `calibration_approved` 必须是布尔值")
+    if "features" in raw and not isinstance(raw["features"], dict):
+        raise ConfigError(f"{cfg_path.name}: `features` 必须是对象")
+
     merged = deep_merge(DEFAULT_PROJECT_CONFIG, raw)
-    if "lines" in raw and isinstance(raw["lines"], dict):
+    if "lines" in raw:
         merged["lines"] = copy.deepcopy(raw["lines"])
-    if "parts" in raw and isinstance(raw["parts"], list):
+    if "parts" in raw:
         merged["parts"] = copy.deepcopy(raw["parts"])
     return merged
 
 
 def load_rules() -> dict[str, Any]:
-    raw = load_json(BIBLE / "linter_rules.json", {})
-    return deep_merge(DEFAULT_LINTER_RULES, raw)
+    rules_path = BIBLE / "linter_rules.json"
+    raw = load_json(rules_path, {})
+    for key in (
+        "tracked_phrases",
+        "tracked_patterns_regex",
+        "ai_cliches",
+        "hard_forbidden_patterns",
+        "closing_buckets",
+    ):
+        if key in raw and not isinstance(raw[key], list):
+            raise ConfigError(f"{rules_path.name}: `{key}` 必须是数组")
+    for key in ("line_forbidden_patterns", "opening_stereotype_patterns", "rhythm_gate"):
+        if key in raw and not isinstance(raw[key], dict):
+            raise ConfigError(f"{rules_path.name}: `{key}` 必须是对象")
+    if "simile_regex" in raw and not isinstance(raw["simile_regex"], str):
+        raise ConfigError(f"{rules_path.name}: `simile_regex` 必须是字符串")
+
+    merged = deep_merge(DEFAULT_LINTER_RULES, raw)
+    _validate_regex(merged.get("simile_regex", ""), "linter_rules.simile_regex")
+    for idx, item in enumerate(merged.get("hard_forbidden_patterns", [])):
+        if not isinstance(item, dict):
+            raise ConfigError(f"linter_rules.hard_forbidden_patterns[{idx}] 必须是对象")
+        _validate_regex(item.get("pattern", ""), f"hard_forbidden_patterns[{idx}].pattern")
+    for lid, items in merged.get("line_forbidden_patterns", {}).items():
+        if not isinstance(items, list):
+            raise ConfigError(f"linter_rules.line_forbidden_patterns[{lid}] 必须是数组")
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ConfigError(f"line_forbidden_patterns[{lid}][{idx}] 必须是对象")
+            _validate_regex(item.get("pattern", ""), f"line_forbidden_patterns[{lid}][{idx}].pattern")
+    for idx, item in enumerate(merged.get("closing_buckets", [])):
+        if not isinstance(item, dict):
+            raise ConfigError(f"linter_rules.closing_buckets[{idx}] 必须是对象")
+        _validate_regex(item.get("pattern", ""), f"closing_buckets[{idx}].pattern")
+        if "exclude" in item:
+            _validate_regex(item.get("exclude", ""), f"closing_buckets[{idx}].exclude")
+    for idx, item in enumerate(merged.get("tracked_patterns_regex", [])):
+        if not isinstance(item, dict):
+            raise ConfigError(f"linter_rules.tracked_patterns_regex[{idx}] 必须是对象")
+        _validate_regex(item.get("pattern", ""), f"tracked_patterns_regex[{idx}].pattern")
+    return merged
 
 
 def iter_scene_cards() -> list[tuple[str, Path, dict[str, str]]]:
@@ -301,7 +426,105 @@ def derived_appearances(char_code: str, before_scene: str | None = None) -> int:
     return count
 
 
-# ---------- Markdown 表格与统一隔离工具（F1/F2/F3/F4/F5） ----------
+def gate_context_sha(
+    scene_code: str, cfg: dict[str, Any] | None = None, rules: dict[str, Any] | None = None
+) -> str:
+    """
+    计算决定某场门禁结论的完整上下文指纹（不含本场正文自身 SHA）：
+    包含生效规则、本场叙事线、校准样本、查重白名单及严格早于本场的前序草稿。
+    任一要素变化均会使历史 PASS/WAIVED 结论变为 STALE 需重验。
+    """
+    eff_cfg = cfg if cfg is not None else load_config()
+    eff_rules = rules if rules is not None else load_rules()
+
+    card = OUTLINE / "scenes" / f"{scene_code}.md"
+    line_id = "?"
+    if card.exists():
+        meta, _ = parse_frontmatter(card)
+        line_id = meta.get("line", "?") or "?"
+
+    cal_hashes: list[list[str]] = []
+    cal_dir = BIBLE / "calibration"
+    if cal_dir.exists():
+        for p in sorted(cal_dir.glob("*.md")):
+            if p.name == "README.md" or is_derivative(p):
+                continue
+            lid = p.stem.split("_", 1)[0]
+            if lid == line_id or line_id == "?":
+                cal_hashes.append([p.name, draft_sha256(p)])
+
+    allow_path = BIBLE / "copy_allowlist.txt"
+    allow_sha = draft_sha256(allow_path) if allow_path.exists() else ""
+
+    cur_key = scene_sort_key(scene_code)
+    prior_drafts: list[list[str]] = []
+    if DRAFTS.exists():
+        card_lines = {sc: m.get("line", "?") for sc, _, m in iter_scene_cards()}
+        d_files = sorted(
+            [
+                p
+                for p in DRAFTS.glob("S*.md")
+                if SCENE_CODE_RE.match(p.stem)
+                and not is_derivative(p)
+                and scene_sort_key(p.stem) < cur_key
+            ],
+            key=lambda p: scene_sort_key(p.stem),
+        )
+        for p in d_files:
+            prior_drafts.append([p.stem, card_lines.get(p.stem, "?"), draft_sha256(p)])
+
+    payload = {
+        "rules": eff_rules,
+        "line": line_id,
+        "calibrations": cal_hashes,
+        "allowlist_sha": allow_sha,
+        "prior_drafts": prior_drafts,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def load_gate(scene_code: str) -> dict[str, Any] | None:
+    gpath = REVIEWS / f"{scene_code}_gate.json"
+    if not gpath.exists():
+        return None
+    try:
+        data = json.loads(gpath.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {"_error": True}
+    return data if isinstance(data, dict) else {"_error": True}
+
+
+def gate_status(
+    scene_code: str, cfg: dict[str, Any] | None = None, rules: dict[str, Any] | None = None
+) -> str:
+    """返回门禁状态：`-`（未运行）/ `ERR` / `STALE` / `HARD` / `REVIEW` / `WAIVED` / `PASS`。"""
+    data = load_gate(scene_code)
+    if data is None:
+        return "-"
+    if data.get("_error"):
+        return "ERR"
+    dpath = DRAFTS / f"{scene_code}.md"
+    if not dpath.exists() or data.get("draft_sha") != draft_sha256(dpath):
+        return "STALE"
+    try:
+        expected_ctx = gate_context_sha(scene_code, cfg=cfg, rules=rules)
+    except ConfigError:
+        return "ERR"
+    if data.get("context_sha") != expected_ctx:
+        return "STALE"
+    try:
+        res = int(data.get("result", 1))
+    except (TypeError, ValueError):
+        return "ERR"
+    if res == 1:
+        return "HARD"
+    if res == 2:
+        return "REVIEW"
+    return "WAIVED" if data.get("waivers") else "PASS"
+
+
+# ---------- Markdown 表格与统一隔离工具 ----------
 
 
 def split_md_row(line: str) -> list[str]:
@@ -343,6 +566,52 @@ def parse_md_tables(text: str) -> list[tuple[int, list[str], list[tuple[int, lis
     return tables
 
 
+def _find_id_col(header: list[str]) -> int:
+    for k, h in enumerate(header):
+        hs = h.strip()
+        if hs.upper() == "ID" or any(x in hs for x in ("ID", "编号", "序号")):
+            return k
+    return 0
+
+
+def redact_isolated_table_columns(text: str, marker: str = ISOLATE_MARK) -> str:
+    """对全文任意普通 Markdown 表格中表头带隔离标记（`写前隔离`）的列进行统一遮蔽。"""
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    in_fence = False
+    while i < len(lines):
+        if re.match(r"^\s*```", lines[i]):
+            in_fence = not in_fence
+            out.append(lines[i])
+            i += 1
+            continue
+        if in_fence or not lines[i].strip().startswith("|"):
+            out.append(lines[i])
+            i += 1
+            continue
+        block: list[str] = []
+        while i < len(lines) and lines[i].strip().startswith("|"):
+            block.append(lines[i])
+            i += 1
+        if len(block) < 2:
+            out.extend(block)
+            continue
+        header = split_md_row(block[0])
+        has_sep = is_md_sep(block[1])
+        rcols = {k for k, h in enumerate(header) if marker and marker in h}
+        if not rcols:
+            out.extend(block)
+            continue
+        out.extend(block[:2] if has_sep else block[:1])
+        body = block[2:] if has_sep else block[1:]
+        for ln in body:
+            cells = split_md_row(ln)
+            redacted = ["（已隔离）" if k in rcols else c for k, c in enumerate(cells)]
+            out.append("| " + " | ".join(redacted) + " |")
+    return "\n".join(out)
+
+
 def _filter_table_block(
     block: list[str],
     cur: tuple[int, str],
@@ -362,6 +631,9 @@ def _filter_table_block(
     if scol is None and not rcols:
         return block
 
+    id_col = _find_id_col(header)
+    pin_upper = {p.strip().strip("`").upper() for p in pin_ids if p and p.strip()}
+
     rows: list[tuple[str, list[str], tuple[int, str] | None]] = []
     for ln in body:
         cells = split_md_row(ln)
@@ -379,15 +651,10 @@ def _filter_table_block(
     res = block[:2] if has_sep else block[:1]
     for ln, cells, key in rows:
         pinned = False
-        if pin_ids:
-            for c in cells:
-                c_clean = c.strip("`").strip()
-                if c_clean in pin_ids or any(
-                    re.search(rf"(?<![A-Za-z0-9_-]){re.escape(pid)}(?![A-Za-z0-9_-])", c)
-                    for pid in pin_ids
-                ):
-                    pinned = True
-                    break
+        if pin_upper and id_col < len(cells):
+            cell_id = cells[id_col].strip("`").strip().upper()
+            if cell_id in pin_upper:
+                pinned = True
         if keep_keys is not None and not pinned:
             if key is None and not keep_unindexed:
                 continue
@@ -416,7 +683,7 @@ def filter_scene_tables(
     - back=None 保留全部过去场次；back=k 只保留最近 k 个过去场次；
     - forward=0（默认）绝不保留任何未来场次；
     - redact_marker：表头含此标记的列一律替换为“（已隔离）”；
-    - pin_ids：命中这些 ID 的行无条件保留（如本场点名的 TH-XX）。
+    - pin_ids：仅匹配表头确定的主 ID 列，防止描述/回收列提及他号造成误选。
     """
     cur = scene_sort_key(current)
     lines = text.splitlines()
@@ -454,13 +721,13 @@ def _indent_width(line: str) -> int:
 
 def drop_isolated_sections(text: str, marker: str = ISOLATE_MARK) -> str:
     """
-    剔除带隔离标记（默认 `写前隔离`）的内容，表格除外（表格的隔离列由 filter_scene_tables 处理）：
+    剔除带隔离标记（默认 `写前隔离`）的内容，表格除外（表格的隔离列由 redact_isolated_table_columns / filter_scene_tables 处理）：
     1. 整节隔离：标题含标记时，删除该标题及其所有子章节；
     2. 行级隔离：普通段落行或列表项含标记时删除该行；列表项连同其缩进续行一并删除。
     """
     out: list[str] = []
     skip_level: int | None = None
-    item_indent: int | None = None  # 正在跳过的隔离列表项的缩进
+    item_indent: int | None = None
     in_fence = False
     for line in text.splitlines():
         if re.match(r"^\s*```", line):
@@ -482,7 +749,7 @@ def drop_isolated_sections(text: str, marker: str = ISOLATE_MARK) -> str:
             elif skip_level is None:
                 if item_indent is not None:
                     if line.strip() and _indent_width(line) > item_indent:
-                        continue  # 隔离列表项的缩进续行
+                        continue
                     item_indent = None
                 if marker in line and not line.lstrip().startswith("|"):
                     lm = _LIST_ITEM_RE.match(line)
@@ -528,6 +795,7 @@ def wrap_source(rel_path: str, text: str, *, drop_isolated: bool = True, demote_
     body = strip_comments(text)
     if drop_isolated:
         body = drop_isolated_sections(body)
+        body = redact_isolated_table_columns(body)
     if demote_by > 0:
         body = demote_headings(body, by=demote_by)
     return f'<source path="{rel_path}">\n{body.strip()}\n</source>'

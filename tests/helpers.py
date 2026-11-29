@@ -1,4 +1,4 @@
-"""测试脚手架：复制洁净框架至临时目录并叠加迷你小说夹具，通过 NOVEL_ROOT 驱动全部 CLI 工具。"""
+"""测试脚手架：从固定最小模板构造洁净临时项目（绝不继承工作区中的真实草稿、审稿单或设定），通过 NOVEL_ROOT 驱动 CLI。"""
 from __future__ import annotations
 
 import json
@@ -13,12 +13,97 @@ TOOLS_DIR = FRAMEWORK_ROOT / "06_system" / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+import _common  # noqa: E402
+
+_MINIMAL_LEDGER = """# 动态状态账本（Hot / Cold Ledger）
+
+## 一、全局不可逆事实（Permanent Canon Facts）
+- （暂无）
+
+## 二、动态关键道具与物品流转（Prop State Tracking）
+
+| 道具名称 | 当前持有人 / 所在地点 | 物理状态（完好/损坏/消耗/遗失） | 生效场次 | 备注 |
+|---|---|---|---|---|
+| 银钥匙 | 周明口袋 | 完好 | S01 | 初始携带 |
+
+## 三、人物实时状态（热区）
+
+| 人物编号 | 当前所在位置 | 身体 / 精神外显余波 | 知情边界变化 | 生效场次 |
+|---|---|---|---|---|
+| `A01` | — | — | — | — |
+
+## 四、近期场次时间与动作衔接尾锚（仅保留最近 5 场）
+<!-- 格式：- Sxx (时间 / 地点)：本场结尾停留在何处动作或声音上，下场若紧接需注意物理连续性。 -->
+
+## 五、历史归档区（Cold Archive — 6 场之前）
+"""
+
+_MINIMAL_MOTIFS = """# 意象、比喻与高频标签追踪账本（Motifs Used）
+
+| 场次 | 本场使用的新鲜比喻（简录） | 本场复用到的核心意象 | 本场出现的标志外貌标签或特定专名/品牌 | 疲劳警示备注 |
+|---|---|---|---|---|
+| S01 | 钝锯子拉过防盗网 | 细雨 | — | — |
+"""
+
+_MINIMAL_PROFILE = """# 人类作者改稿偏好画像（Author Editing Profile）
+
+> 说明：默认留白。
+
+---
+
+## 一、已观察到的作者删改倾向
+<!-- 待填入 -->
+
+---
+
+## 二、作者亲手改写的标杆范例
+<!-- 待填入 -->
+"""
+
 
 def copy_framework(dst: Path) -> Path:
+    """构造完全与当前工作区创作内容隔离的洁净项目骨架（#24）。"""
     proj = dst / "proj"
-    for sub in ("00_bible", "01_outline", "02_state", "03_drafts", "04_summaries", "05_reviews", "07_packets"):
-        shutil.copytree(FRAMEWORK_ROOT / sub, proj / sub)
+    for sub in (
+        "00_bible/calibration",
+        "00_bible/characters",
+        "00_bible/voices",
+        "01_outline/scenes",
+        "02_state",
+        "03_drafts",
+        "04_summaries",
+        "05_reviews",
+        "07_packets",
+    ):
+        (proj / sub).mkdir(parents=True, exist_ok=True)
+    for keep in ("03_drafts", "04_summaries", "05_reviews", "07_packets"):
+        (proj / keep / ".gitkeep").write_text("", encoding="utf-8")
+
+    # 仅复制框架级系统提示词
     shutil.copytree(FRAMEWORK_ROOT / "06_system" / "prompts", proj / "06_system" / "prompts")
+
+    # 写入固定最小模板，绝不读取工作区里用户已修改的圣经、大纲、账本或审稿单
+    (proj / "00_bible/project_config.json").write_text(
+        json.dumps(_common.DEFAULT_PROJECT_CONFIG, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (proj / "00_bible/linter_rules.json").write_text(
+        json.dumps(_common.DEFAULT_LINTER_RULES, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (proj / "00_bible/copy_allowlist.txt").write_text("# 查重白名单\n", encoding="utf-8")
+    (proj / "00_bible/style_rules.md").write_text(
+        "# 文风规则\n\n## 一、心理呈现模式\n- 模式 B：克制白描。\n", encoding="utf-8"
+    )
+    (proj / "00_bible/world.md").write_text("# 世界规则\n\n现实都市背景。\n", encoding="utf-8")
+    (proj / "00_bible/glossary.md").write_text("# 术语表\n\n统一采用二十四小时制中的“零点”。\n", encoding="utf-8")
+    (proj / "00_bible/voices/voice_A.md").write_text("# A线声线\n\n冷静贴身。\n", encoding="utf-8")
+    (proj / "00_bible/author_editing_profile.md").write_text(_MINIMAL_PROFILE, encoding="utf-8")
+    (proj / "00_bible/calibration/README.md").write_text("# 校准说明\n", encoding="utf-8")
+    (proj / "02_state/ledger.md").write_text(_MINIMAL_LEDGER, encoding="utf-8")
+    (proj / "02_state/motifs_used.md").write_text(_MINIMAL_MOTIFS, encoding="utf-8")
+    (proj / "02_state/change_requests.md").write_text(
+        "# 变更申请\n\n| CR_ID | 来源 | 内容 | 等级 | 影响 | 状态 |\n|---|---|---|---|---|---|\n",
+        encoding="utf-8",
+    )
     return proj
 
 
@@ -76,9 +161,9 @@ def seed_mini_project(dst: Path) -> Path:
     )
     (proj / "00_bible/premise.md").write_text(
         "# 前提\n\n## 一、一句话核\n- 核心设定：一个账目员发现账本不对。\n\n"
-        "## 五、终局与读者同谋（写前隔离）\n- 结局：SECRET-ENDING-CAPTURE\n\n"
+        "## 四、终局与读者同谋（写前隔离）\n- 结局：SECRET-ENDING-CAPTURE\n\n"
         "### 终局细化\n- 细节：SECRET-ENDING-SUB\n\n"
-        "## 六、公开备忘\n- VISIBLE-NOTE\n",
+        "## 五、公开备忘\n- VISIBLE-NOTE\n",
         encoding="utf-8",
     )
     (proj / "00_bible/core_lens.md").write_text(
@@ -148,7 +233,7 @@ def seed_mini_project(dst: Path) -> Path:
     write_card("S13", "A", "pending", intensity=1)
 
     (proj / "03_drafts/S01.md").write_text(
-        "第一段：清晨下了点细雨，铁皮棚顶滴滴答答响。\n\n"
+        "第一段：清晨下了点细雨。铁皮棚顶滴滴答答响。\n\n"
         "第二段：他翻了翻桌上的旧单据，*手指有点发凉*。\n\n"
         "***\n\n"
         "第三段：窗外的风像一把钝锯子拉过防盗网。\n\n"
@@ -158,6 +243,9 @@ def seed_mini_project(dst: Path) -> Path:
     (proj / "04_summaries/S01.md").write_text("S01摘要：清晨细雨，周明在桌前核对旧单据。", encoding="utf-8")
     for role in ("continuity", "style", "aiflavor", "lens"):
         (proj / f"05_reviews/S01_r1_{role}.md").write_text(f"# S01\n- **结论**：`PASS`\n", encoding="utf-8")
+
+    # 为已完成场次 S01 写入初始有效门禁记录
+    run_tool(proj, "audit_corpus.py", ["--gate", "S01"])
 
     (proj / "03_drafts/S02.md").write_text(
         "S02第一段：午后走廊很安静，只有打印机咔哒作响。\n\n"
