@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import FRAMEWORK_ROOT, run_tool, seed_mini_project
+from tests.helpers import FRAMEWORK_ROOT, review_submission_path, run_tool, seed_mini_project
 import _common  # noqa: E402
 import audit_corpus  # noqa: E402
 import export_book  # noqa: E402
@@ -267,21 +267,22 @@ class TestWorkflowAndGateHardening(unittest.TestCase):
             d3.write_text("版本A：风像铁片一样刮过窗框。\n\n他站在门外听水表转。", encoding="utf-8")
             self.assertEqual(run_tool(proj, "build_packet.py", ["S03", "--mode", "review"]).returncode, 0)
             sha_a = _common.draft_sha256(d3)
+            self.assertIn("review_r1", run_tool(proj, "next_step.py", ["S03"]).stdout)
 
             # #12: 先交 3 份，只缺 aiflavor -> 只生成 1 份提示词，绝不重派另外 3 人
             for role in ("continuity", "style", "lens"):
-                (proj / f"05_reviews/S03_r1_{role}.md").write_text(
+                review_submission_path(proj, "S03", 1, role).write_text(
                     f"# S03\n- **草稿版本**：`{sha_a}`\n- **结论**：`PASS`\n", encoding="utf-8"
                 )
             part = run_tool(proj, "next_step.py", ["S03"])
             self.assertEqual(part.returncode, 0, part.stderr)
             self.assertIn("共 1 位", part.stdout)
             self.assertTrue((proj / "07_packets/S03_r1_aiflavor_prompt.md").exists())
-            self.assertFalse((proj / "07_packets/S03_r1_continuity_prompt.md").exists())
+            self.assertNotIn("S03_r1_continuity_prompt.md", part.stdout)
 
             # #10: 在途盲审期间将正文改为版本 B，第 4 份审稿单仍引用 A -> 必须阻断进门禁并重派
             d3.write_text("版本B：风像玻璃碴一样刮过铁门。\n\n他蹲在墙根数台阶。", encoding="utf-8")
-            (proj / "05_reviews/S03_r1_aiflavor.md").write_text(
+            review_submission_path(proj, "S03", 1, "aiflavor").write_text(
                 f"# S03\n- **草稿版本**：`{sha_a}`\n- **结论**：`PASS`\n", encoding="utf-8"
             )
             stale = run_tool(proj, "next_step.py", ["S03"])
@@ -294,10 +295,10 @@ class TestWorkflowAndGateHardening(unittest.TestCase):
             sha_b = _common.draft_sha256(d3)
             self.assertEqual(run_tool(proj, "build_packet.py", ["S03", "--mode", "review"]).returncode, 0)
             for role in ("continuity", "style", "aiflavor"):
-                (proj / f"05_reviews/S03_r1_{role}.md").write_text(
+                review_submission_path(proj, "S03", 1, role).write_text(
                     f"# S03\n- **草稿版本**：`{sha_b}`\n- **结论**：`PASS`\n", encoding="utf-8"
                 )
-            (proj / "05_reviews/S03_r1_lens.md").write_text(
+            review_submission_path(proj, "S03", 1, "lens").write_text(
                 f"# S03\n- **草稿版本**：`{sha_b}`\n- **结论**：`REVISE`\n", encoding="utf-8"
             )
             self.assertIn("revise_r1", run_tool(proj, "next_step.py", ["S03"]).stdout)
@@ -493,16 +494,17 @@ class TestDoctorMetricsDiffAndContract(unittest.TestCase):
 
             # #24: 在塞满真实作品与 S02 审稿单的仓库副本中运行生命周期测试，依然必须通过
             dirty_repo = Path(td) / "dirty_repo"
-            shutil.copytree(
-                FRAMEWORK_ROOT,
-                dirty_repo,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "dist"),
-            )
+            for folder in ("06_system", "tests"):
+                shutil.copytree(FRAMEWORK_ROOT / folder, dirty_repo / folder, ignore=shutil.ignore_patterns("__pycache__"))
+            for folder in ("00_bible", "03_drafts", "05_reviews"):
+                (dirty_repo / folder).mkdir()
+            (dirty_repo / "00_bible/core_lens.md").write_text("# 已定稿的透镜\n读者始终先听见妹妹的声音。\n", encoding="utf-8")
             for role in ("continuity", "style", "aiflavor", "lens"):
                 (dirty_repo / f"05_reviews/S02_r1_{role}.md").write_text("- **结论**：`PASS`\n", encoding="utf-8")
             (dirty_repo / "03_drafts/S09.md").write_text("真实作品草稿。", encoding="utf-8")
             sub = subprocess.run(
-                [sys.executable, "-m", "unittest", "tests.test_workflow_and_status"],
+                [sys.executable, "-m", "unittest", "tests.test_workflow_and_status",
+                 "tests.test_v221_regressions.TestIsolationLineLevel"],
                 cwd=str(dirty_repo),
                 capture_output=True,
                 text=True,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -18,6 +19,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import _common  # noqa: E402
+import build_packet  # noqa: E402
 
 REQUIRED_SCENE_KEYS = (
     "scene",
@@ -33,17 +35,27 @@ REQUIRED_SCENE_KEYS = (
 )
 REVIEW_ROLES = ("continuity", "style", "aiflavor", "lens")
 RESOLVED_STATUS_RE = re.compile(r"^(?:已收束|已回收|resolved|done)(?:\s*[\(（].*[\)）])?$", re.I)
+PLACEHOLDER_RE = re.compile(r"【\s*(?:待定|暂定|待填|TODO(?![a-z]))", re.I)
 
 
 def count_unfilled_markers(folder: Path, exclude_names: set[str]) -> list[tuple[str, int]]:
     results: list[tuple[str, int]] = []
     if not folder.exists():
         return results
+    # 从同目录的空白模板识别场卡等文件沿用的填表提示。
+    template_fields = {
+        path.parent: set(re.findall(r"【[^【】\n]+】", _common.strip_comments(path.read_text(encoding="utf-8-sig"))))
+        for path in folder.rglob("_TEMPLATE.md")
+    }
     for md in sorted(folder.rglob("*.md")):
         if md.name in exclude_names or _common.is_derivative(md):
             continue
         cleaned = _common.strip_comments(md.read_text(encoding="utf-8-sig"))
-        cnt = sum(1 for line in cleaned.splitlines() if "【" in line)
+        prompts = template_fields.get(md.parent, set())
+        cnt = sum(
+            1 for line in cleaned.splitlines()
+            if PLACEHOLDER_RE.search(line) or any(prompt in line for prompt in prompts)
+        )
         if cnt:
             results.append((str(md.relative_to(_common.ROOT)).replace("\\", "/"), cnt))
     return results
@@ -54,15 +66,17 @@ def count_table_pending(md_path: Path, ignore_keyword: str = "示例") -> tuple[
         return (0, 0)
     total = 0
     pending = 0
-    for line in md_path.read_text(encoding="utf-8-sig").splitlines():
-        s = line.strip()
-        if not s.startswith("|") or _common.is_md_sep(s) or ("状态" in s and "ID" in s):
+    raw = _common.strip_comments(md_path.read_text(encoding="utf-8-sig"))
+    for _, header, rows in _common.parse_md_tables(raw):
+        status_col = next((i for i, h in enumerate(header) if "状态" in h), None)
+        if status_col is None:
             continue
-        if ignore_keyword and ignore_keyword in s:
-            continue
-        total += 1
-        if any(tok in s for tok in ("待分配", "待定", "pending", "待处理")):
-            pending += 1
+        for _, cells in rows:
+            if status_col >= len(cells) or (ignore_keyword and any(ignore_keyword in c for c in cells)):
+                continue
+            total += 1
+            if any(tok in cells[status_col].lower() for tok in ("待分配", "待定", "pending", "待处理", "待审批")):
+                pending += 1
     return (total, pending)
 
 
@@ -70,8 +84,9 @@ def count_cjk_words(path: Path) -> int:
     return _common.count_prose_chars(path.read_text(encoding="utf-8-sig"))
 
 
-def get_gate_status(scene_code: str, cfg: dict | None = None, rules: dict | None = None) -> str:
-    return _common.gate_status(scene_code, cfg=cfg, rules=rules)
+def get_gate_status(scene_code: str, cfg: dict | None = None, rules: dict | None = None,
+                    context: _common.GateContext | None = None) -> str:
+    return _common.gate_status(scene_code, cfg=cfg, rules=rules, context=context)
 
 
 def sync_roster() -> int:
@@ -79,33 +94,24 @@ def sync_roster() -> int:
     if not roster_path.exists():
         print(f"错误：找不到 `{roster_path}`", file=sys.stderr)
         return 3
-    lines = roster_path.read_text(encoding="utf-8-sig").splitlines()
-    new_lines: list[str] = []
+    raw = roster_path.read_text(encoding="utf-8-sig")
+    lines = raw.splitlines()
     updated = 0
-    count_col: int | None = None
-    for line in lines:
-        s = line.strip()
-        if s.startswith("|"):
-            cells = _common.split_md_row(s)
-            if count_col is None and any("出场次数" in c for c in cells):
-                count_col = next(i for i, c in enumerate(cells) if "出场次数" in c)
-                new_lines.append(line)
+    for _, header, rows in _common.parse_md_tables(raw):
+        count_col = next((i for i, h in enumerate(header) if "出场次数" in h), None)
+        if count_col is None:
+            continue
+        id_col = _common._find_id_col(header)
+        for number, cells in rows:
+            if max(id_col, count_col) >= len(cells):
                 continue
-            if _common.is_md_sep(s):
-                new_lines.append(line)
+            code = cells[id_col].strip("`")
+            if not re.fullmatch(r"[A-Za-z]+\d+", code):
                 continue
-            if count_col is not None and cells and re.match(r"^[A-Za-z]+\d+$", cells[0].strip("`")):
-                char_code = cells[0].strip("`")
-                cnt = _common.derived_appearances(char_code, before_scene=None)
-                if count_col < len(cells):
-                    cells[count_col] = f"`{cnt}`"
-                    updated += 1
-                    new_lines.append("| " + " | ".join(cells) + " |")
-                    continue
-        else:
-            count_col = None
-        new_lines.append(line)
-    roster_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            cells[count_col] = f"`{_common.derived_appearances(code)}`"
+            lines[number - 1] = "| " + " | ".join(cells) + " |"
+            updated += 1
+    _common.atomic_write_text(roster_path, "\n".join(lines) + "\n")
     print(f"已幂等同步 `_ROSTER.md` 中 {updated} 个角色的累计出场次数。")
     return 0
 
@@ -150,7 +156,13 @@ def run_doctor() -> int:
     # 3. 账本“近期尾锚”条目数量检查（<= 5）
     ledger_path = _common.STATE / "ledger.md"
     if ledger_path.exists():
-        l_raw = _common.strip_comments(ledger_path.read_text(encoding="utf-8-sig"))
+        # 保留注释内的换行，迁移提示才能指向原账本对应的行。
+        l_raw = re.sub(r"<!--.*?-->", lambda m: "\n" * m[0].count("\n"),
+                       ledger_path.read_text(encoding="utf-8-sig"), flags=re.S)
+        _, undated = build_packet.ledger_view(l_raw, None)
+        for line_no in undated:
+            issues.append(f"[账本缺生效场次] 02_state/ledger.md:{line_no} 请补录生效场次，"
+                          "开场即成立的事实可标为「初始」。该条在补录前暂不进入上下文包。")
         m = re.search(r"##\s+四、[^\n]*\n(.*?)(?=\n##\s+|\Z)", l_raw, flags=re.S)
         if m:
             bullets = [ln for ln in m.group(1).splitlines() if re.match(r"^\s*[-*]\s+\S", ln)]
@@ -161,6 +173,7 @@ def run_doctor() -> int:
 
     # 4. 场景卡、透镜矩阵、时间线、角色、灵感、伏笔与完成态交叉校验
     cards = _common.iter_scene_cards()
+    gate_context = _common.GateContext(rules, cards)
     card_map_upper = {sc.upper(): (sc, path, meta) for sc, path, meta in cards}
     valid_lines = set(cfg.get("lines", {}).keys())
     lead_enabled = bool(cfg.get("features", {}).get("intensity_lead_gate", True))
@@ -177,10 +190,11 @@ def run_doctor() -> int:
                 if scol >= len(cells):
                     continue
                 row_txt = " ".join(cells)
-                if not cards and "【" in row_txt:
-                    continue
-                if cards and "【" in row_txt:
-                    issues.append(f"[时间线残留占位符] 01_outline/world_timeline.md:{row_ln} 仍含未填充占位符 `【`")
+                marker = PLACEHOLDER_RE.search(row_txt)
+                if marker:
+                    if not cards:
+                        continue
+                    issues.append(f"[时间线残留占位符] 01_outline/world_timeline.md:{row_ln} 含有 `{marker.group()}` 标记")
                 cell = cells[scol]
                 refs = _common.SCENE_IN_CELL.findall(cell)
                 if "幕后" in cell and not refs:
@@ -222,21 +236,23 @@ def run_doctor() -> int:
         sp_raw = _common.strip_comments(sp_path.read_text(encoding="utf-8-sig"))
         for _, header, rows in _common.parse_md_tables(sp_raw):
             id_col = _common._find_id_col(header)
+            status_col = next((i for i, h in enumerate(header) if "状态" in h), None)
             for row_ln, cells in rows:
-                if not cells or "示例" in "".join(cells):
+                if id_col >= len(cells) or "示例" in "".join(cells):
                     continue
-                if id_col < len(cells):
-                    sid = cells[id_col].strip("`").strip()
-                    if sid:
-                        spark_ids_defined.add(sid.upper())
-                status_cell = cells[-1]
+                sid = cells[id_col].strip("`").strip()
+                if sid:
+                    spark_ids_defined.add(sid.upper())
+                if status_col is None or status_col >= len(cells):
+                    continue
+                status_cell = cells[status_col]
                 m_used = re.search(r"已使用\((S\d+[a-zA-Z]*)\)", status_cell, re.I)
                 if m_used and cards:
                     ref_sc = m_used.group(1)
                     entry = card_map_upper.get(ref_sc.upper())
                     if entry is None or entry[2].get("status", "").lower() != "done":
                         issues.append(
-                            f"[灵感状态失配] 00_bible/sparks_inbox.md:{row_ln} `{cells[0].strip('`')}` 标记为已使用({ref_sc})，但该场次不存在或未完成"
+                            f"[灵感状态失配] 00_bible/sparks_inbox.md:{row_ln} `{sid}` 标记为已使用({ref_sc})，但该场次不存在或未完成"
                         )
 
     if cards:
@@ -271,7 +287,7 @@ def run_doctor() -> int:
                 for role in REVIEW_ROLES:
                     if not (_common.REVIEWS / f"{sc}_r1_{role}.md").exists():
                         issues.append(f"[完成态缺审稿单] {sc} 标记 done，但 05_reviews/{sc}_r1_{role}.md 缺失")
-                gs = get_gate_status(sc, cfg=cfg, rules=rules)
+                gs = get_gate_status(sc, context=gate_context)
                 if gs not in {"PASS", "WAIVED"}:
                     issues.append(f"[完成态门禁异常] {sc} 标记 done，但门禁状态为 `{gs}`（需 PASS 或 WAIVED）")
                 intensity = _common.parse_intensity(meta.get("intensity")) or 0
@@ -293,9 +309,10 @@ def run_doctor() -> int:
                     if "示例" in tid:
                         continue
                     row_txt = " ".join(cells)
-                    if "【" in row_txt:
+                    marker = PLACEHOLDER_RE.search(row_txt)
+                    if marker:
                         issues.append(
-                            f"[伏笔表残留占位符] 01_outline/threads.md:{row_ln} `{tid}` 含有未填充占位符 `【`"
+                            f"[伏笔表残留占位符] 01_outline/threads.md:{row_ln} `{tid}` 含有 `{marker.group()}` 标记"
                         )
                     for ref in _common.SCENE_IN_CELL.findall(row_txt):
                         if ref.upper() not in card_map_upper:
@@ -324,16 +341,20 @@ def run_doctor() -> int:
         # 4.5 角色卡揭示表场次引用检查
         cdir = _common.BIBLE / "characters"
         if cdir.exists():
+            roster = build_packet.roster_debuts()
             for cf in sorted(cdir.glob("*.md")):
                 if cf.name in {"_ROSTER.md", "_TEMPLATE.md"} or _common.is_derivative(cf):
                     continue
                 craw = _common.strip_comments(cf.read_text(encoding="utf-8-sig"))
+                _, issue = build_packet.character_debut(craw, cf.stem, roster)
+                if issue:
+                    issues.append(f"[角色首场记录] 00_bible/characters/{cf.name} {issue}")
                 for _, header, rows in _common.parse_md_tables(craw):
                     scol = next((i for i, h in enumerate(header) if any(k in h for k in ("场次", "解锁"))), None)
                     if scol is None:
                         continue
                     for row_ln, cells in rows:
-                        if scol < len(cells) and "【" not in "".join(cells):
+                        if scol < len(cells):
                             for ref in _common.SCENE_IN_CELL.findall(cells[scol]):
                                 if ref.upper() not in card_map_upper:
                                     issues.append(
@@ -371,7 +392,7 @@ def show_status() -> int:
     )
     outline_unfilled = count_unfilled_markers(_common.OUTLINE, {"_TEMPLATE.md"})
 
-    print("[1] 圣经与大纲待补充字段（含 `【` 标记）")
+    print("[1] 圣经与大纲待补充字段（待定、TODO 等模板标记）")
     if not bible_unfilled and not outline_unfilled:
         print("  - 无待补充占位符。")
     else:
@@ -415,6 +436,11 @@ def show_status() -> int:
         return 0
 
     total_written_words = 0
+    gate_context = _common.GateContext(rules, cards)
+    review_counts = Counter(
+        path.name.partition("_")[0].casefold()
+        for path in _common.REVIEWS.glob("S*_r*_*.md") if not _common.is_derivative(path)
+    )
     done_cnt = 0
     print("  场次   | 线别 | 烈度 | 状态     | 门禁   | 正文字数 | 摘要 | 盲审数")
     print("  -------+------+------+----------+--------+----------+------+------")
@@ -426,22 +452,12 @@ def show_status() -> int:
             done_cnt += 1
 
         draft = _common.DRAFTS / f"{code}.md"
-        words = count_cjk_words(draft) if draft.exists() else 0
+        words = _common.count_prose_chars(gate_context.documents.get(draft, ""))
         total_written_words += words
 
-        gate_st = get_gate_status(code, cfg=cfg, rules=rules)
+        gate_st = get_gate_status(code, context=gate_context)
         has_summary = "Y" if (_common.SUMMARIES / f"{code}.md").exists() else "-"
-        rev_cnt = (
-            len(
-                [
-                    r
-                    for r in _common.REVIEWS.glob(f"{code}_r*_*.md")
-                    if not _common.is_derivative(r)
-                ]
-            )
-            if _common.REVIEWS.exists()
-            else 0
-        )
+        rev_cnt = review_counts[code.casefold()]
         print(
             f"  {code:<6} | {line:<4} | {intensity:<4} | {status:<8} | {gate_st:<6} | {words:>8} | {has_summary:^4} | {rev_cnt:>4}"
         )

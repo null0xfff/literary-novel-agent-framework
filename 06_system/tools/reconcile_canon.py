@@ -30,7 +30,7 @@ if str(TOOLS_DIR) not in sys.path:
 import _common  # noqa: E402
 
 _CLAUSE_TOKEN_RE = re.compile(
-    r"([“「『‘]*)\s*([^，。；！？!?、…：\r\n“”「」『』‘’]+)\s*([”」』’]*[，。；！？!?、…：]*[”」』’]*)"
+    r"([“「『‘，。；！？!?、…：—]*)\s*([^，。；！？!?、…：—\r\n“”「」『』‘’]+)\s*([”」』’]*[，。；！？!?、…：—]*[”」』’]*)"
 )
 
 
@@ -86,15 +86,59 @@ def run_impact(keywords: list[str]) -> int:
 def _tokenize_clauses_with_punct(text: str) -> list[tuple[str, str, str, str]]:
     """返回 [(lexical_text, lead_punct, trail_punct, full_with_punct), ...]。"""
     tokens: list[tuple[str, str, str, str]] = []
-    for line in text.splitlines():
+    pending = ""
+    for line_number, line in enumerate(text.splitlines()):
+        if line_number:
+            pending += "\n"
         if _common.SCENE_BREAK_LINE_RE.match(line):
             continue
+        found_words = False
         for m in _CLAUSE_TOKEN_RE.finditer(line):
             lead, body, trail = m.group(1), m.group(2).strip(), m.group(3)
             if not body:
                 continue
+            found_words = True
+            lead = pending + lead
+            pending = ""
             tokens.append((body, lead, trail, f"{lead}{body}{trail}"))
+        if not found_words:
+            pending += line.strip()
+    if pending.strip():
+        if tokens:
+            body, lead, trail, full = tokens[-1]
+            tokens[-1] = body, lead, trail + pending, full + pending
+        else:
+            tokens.append(("", pending, "", pending))
     return tokens
+
+
+def _punctuation_changes(before: list[tuple], after: list[tuple]) -> list[tuple[str, str]]:
+    """在相同文字流的共同边界比较句读，允许一侧把同一句拆为多个子句。"""
+    def boundaries(tokens):
+        position = 0
+        ends = {}
+        for index, token in enumerate(tokens, 1):
+            position += len(token[0])
+            ends[position] = index
+        return ends
+
+    if not before or not after:
+        old = "".join(token[3] for token in before)
+        new = "".join(token[3] for token in after)
+        return [(old, new)] if old != new else []
+    ends_after = boundaries(after)
+    changes = []
+    start_before = start_after = 0
+    for position, end_before in boundaries(before).items():
+        if position not in ends_after:
+            continue
+        end_after = ends_after[position]
+        old = "".join(token[3] for token in before[start_before:end_before])
+        new = "".join(token[3] for token in after[start_after:end_after])
+        if old != new:
+            changes.append((old, new))
+        start_before, start_after = end_before, end_after
+    return changes
 
 
 def clause_diff(
@@ -118,13 +162,20 @@ def clause_diff(
     paired_edits: list[tuple[str, str]] = []
     punctuation_edits: list[tuple[str, str]] = []
 
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, cb, ca, autojunk=False).get_opcodes():
+    if "".join(cb) == "".join(ca):
+        opcodes = [("same_text", 0, len(cb), 0, len(ca))]
+    else:
+        opcodes = difflib.SequenceMatcher(None, cb, ca, autojunk=False).get_opcodes()
+    for tag, i1, i2, j1, j2 in opcodes:
         if tag == "equal":
             for b_tok, a_tok in zip(tb[i1:i2], ta[j1:j2]):
                 if (b_tok[1], b_tok[2]) != (a_tok[1], a_tok[2]):
                     punctuation_edits.append((b_tok[3], a_tok[3]))
             continue
         b_chunk, a_chunk = cb[i1:i2], ca[j1:j2]
+        if tag == "same_text" or (tag == "replace" and "".join(b_chunk) == "".join(a_chunk)):
+            punctuation_edits.extend(_punctuation_changes(tb[i1:i2], ta[j1:j2]))
+            continue
         used: set[int] = set()
         for b in b_chunk:
             scored = [
@@ -226,6 +277,8 @@ def format_diff_report(p_before: Path, p_after: Path) -> str:
     if punct_edits:
         lines.append("\n### 六、纯句读与语气标点调整")
         for b_p, a_p in punct_edits[:15]:
+            b_p = b_p.replace("\n\n", "〔换段〕").replace("\n", "〔换行〕")
+            a_p = a_p.replace("\n\n", "〔换段〕").replace("\n", "〔换行〕")
             lines.append(f"- **改前**：{b_p}\n  **改后**：{a_p}")
 
     return "\n".join(lines) + "\n"

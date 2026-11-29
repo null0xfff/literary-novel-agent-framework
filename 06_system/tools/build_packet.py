@@ -26,8 +26,12 @@ if str(TOOLS_DIR) not in sys.path:
 
 import _common  # noqa: E402
 
-PRE_DEBUT_SECTION_KEYWORDS = ("登场前", "远观", "初次建立识别标签", "外貌", "外观")
-INIT_SCENE_TOKENS = ("初始", "基线", "开场", "S00", "s00")
+PRE_DEBUT_SECTIONS = {
+    "登场前可见身份与外观", "登场前可见外观", "初次建立识别标签",
+    "远观", "外貌", "外观", "外貌基线", "外观基线",
+}
+PRE_DEBUT_FIELDS = {"编号", "首次出场场次", "年龄与外貌基线", "登场前可见身份与外观", "登场前可见外观"}
+INIT_SCENE_TOKENS = {"初始", "基线", "开场", "开场基线"}
 
 
 def rel_str(path: Path) -> str:
@@ -48,39 +52,64 @@ def extract_scene_thread_pins(meta: dict[str, str], card_body: str) -> set[str]:
     pins: set[str] = set()
     for tok in re.findall(r"TH-\d+[a-zA-Z]*", meta.get("threads", ""), re.I):
         pins.add(tok.upper())
-    pre_redline = re.split(r"^##\s+.*信息隔离红线", card_body, maxsplit=1, flags=re.M)[0]
+    public = _common.redact_isolated_table_columns(_common.drop_isolated_sections(card_body))
+    pre_redline = re.split(r"^ {0,3}##[ \t]+.*信息隔离红线", public, maxsplit=1, flags=re.M)[0]
     for tok in re.findall(r"TH-\d+[a-zA-Z]*", pre_redline, re.I):
         pins.add(tok.upper())
     return pins
 
 
 def extract_pre_debut_character_view(raw: str) -> str:
-    """
-    正式首次出场前（远观/顺带提及）的角色裁剪视图：
-    仅保留标题、首个二级标题前的公开基础字段，以及外貌/登场前可见外观章节；
-    剥离“人物内在引擎”“阶段秘密与真相隔离表”等后续章节。
-    """
+    """仅投放登场前公开字段与明确标出的外观章节。"""
     out: list[str] = []
-    in_fence = False
-    keep_section = True
-    seen_h2 = False
+    preamble = True
+    keep_section = False
     for line in raw.splitlines():
-        if re.match(r"^\s*```", line):
-            in_fence = not in_fence
-            if keep_section:
+        heading = _common.MD_HEADING_RE.match(line)
+        if heading and len(heading[1]) == 2:
+            preamble = False
+            title = re.sub(r"^[一二三四五六七八九十\d]+[、.．]\s*", "", heading[2])
+            title = re.split(r"[\s(（]", title, maxsplit=1)[0]
+            keep_section = title in PRE_DEBUT_SECTIONS
+        if preamble:
+            field = re.match(r"^\s*[-*+]\s+\*{0,2}([^*：:]+?)\*{0,2}\s*[：:]", line)
+            if field and field[1].strip() in PRE_DEBUT_FIELDS:
                 out.append(line)
-            continue
-        if not in_fence:
-            m = re.match(r"^(#{2,6})\s+(.*)$", line)
-            if m and len(m.group(1)) == 2:
-                seen_h2 = True
-                heading = m.group(2)
-                keep_section = any(k in heading for k in PRE_DEBUT_SECTION_KEYWORDS)
-                if not keep_section:
-                    continue
-        if keep_section or not seen_h2:
+        elif keep_section:
             out.append(line)
     return "\n".join(out).strip()
+
+
+def roster_debuts() -> dict[str, set[str]]:
+    roster = _common.BIBLE / "characters" / "_ROSTER.md"
+    dates: dict[str, set[str]] = {}
+    if roster.exists():
+        text = _common.strip_comments(roster.read_text(encoding="utf-8-sig"))
+        for _, header, rows in _common.parse_md_tables(text):
+            id_col = _common._find_id_col(header)
+            first_col = next((i for i, name in enumerate(header) if "首次出场" in name), None)
+            if first_col is None:
+                continue
+            for _, cells in rows:
+                if max(id_col, first_col) >= len(cells):
+                    continue
+                code = cells[id_col].strip("`").upper()
+                dates.setdefault(code, set()).update(_common.SCENE_IN_CELL.findall(cells[first_col]))
+    return dates
+
+
+def character_debut(raw: str, code: str, roster: dict[str, set[str]]) -> tuple[str | None, str]:
+    dates = set(roster.get(code.upper(), ()))
+    for line in raw.splitlines():
+        field = re.match(r"^\s*(?:[-*+]\s+)?\*{0,2}首次出场(?:场次)?\*{0,2}\s*[：:](.*)$", line)
+        if field:
+            dates.update(_common.SCENE_IN_CELL.findall(field[1]))
+    if not dates:
+        return None, "人物卡和花名册均缺少首次出场场次"
+    ordered = sorted(dates, key=lambda date: (_common.scene_sort_key(date), date))
+    if len({_common.scene_sort_key(date) for date in ordered}) > 1:
+        return ordered[-1], f"首次出场记录不一致（{'、'.join(ordered)}），组包采用较晚场次"
+    return ordered[-1], ""
 
 
 def load_filtered_characters(
@@ -90,6 +119,7 @@ def load_filtered_characters(
     if not codes:
         return "（本场场景卡未列出特定角色代码）"
     cur_key = _common.scene_sort_key(current_code)
+    roster = roster_debuts() if isolate_secrets else {}
     blocks: list[str] = []
     for code in codes:
         cpath = _common.BIBLE / "characters" / f"{code}.md"
@@ -101,22 +131,17 @@ def load_filtered_characters(
         pre_debut_banner = ""
         if isolate_secrets:
             raw = _common.drop_isolated_sections(raw)
-            m_first = re.search(r"首次出场场次[^S]*(S\d+[a-zA-Z]*)", raw, re.I)
-            if m_first and _common.scene_sort_key(m_first.group(1)) > cur_key:
+            first, issue = character_debut(raw, code, roster)
+            if issue:
+                print(f"提示：{code} {issue}。请核对人物卡和花名册。", file=sys.stderr)
+            if first is None or _common.scene_sort_key(first) > cur_key:
                 raw = extract_pre_debut_character_view(raw)
-                pre_debut_banner = (
-                    f"> ⚠️ **【登场前视图隔离】** 该角色正式首次出场在 {m_first.group(1)}，"
-                    "本场仅暴露公开身份与外观基线，已自动隐藏人物内在引擎与秘密表。\n\n"
-                )
-            else:
-                raw = _common.filter_scene_tables(
-                    raw,
-                    current_code,
-                    back=None,
-                    forward=0,
-                    redact_marker=_common.ISOLATE_MARK,
-                    keep_unindexed=False,
-                )
+                reason = f"正式首次出场在 {first}" if first else "首次出场场次待确认"
+                pre_debut_banner = f"> **【登场前视图隔离】** {reason}，本场仅提供公开身份与外观。\n\n"
+            raw = _common.filter_scene_tables(
+                raw, current_code, back=None, forward=0,
+                redact_marker=_common.ISOLATE_MARK, keep_unindexed=False,
+            )
         banner = pre_debut_banner
         if app_n >= 2:
             banner += (
@@ -136,140 +161,137 @@ def load_attached_sparks(spark_ids_str: str) -> str:
     if not sp_path.exists():
         return ""
     raw = _common.strip_comments(sp_path.read_text(encoding="utf-8-sig"))
-    matched_header: list[str] | None = None
-    matched_rows: list[list[str]] = []
-    for _, header, rows in _common.parse_md_tables(raw):
-        id_col = _common._find_id_col(header)
-        for _, cells in rows:
-            if id_col < len(cells):
-                cid = cells[id_col].strip("`").strip().upper()
-                if cid in ids:
-                    if matched_header is None:
-                        matched_header = header
-                    matched_rows.append(cells)
-    if not matched_rows or matched_header is None:
+    public = _common.redact_isolated_table_columns(_common.drop_isolated_sections(raw))
+    selected = _common.select_id_rows(public, ids, rel_str(sp_path))
+    if not selected:
         return ""
-    sep = "| " + " | ".join("---" for _ in matched_header) + " |"
-    table_lines = [
-        "| " + " | ".join(matched_header) + " |",
-        sep,
-        *("| " + " | ".join(r) + " |" for r in matched_rows),
-    ]
+    tables = []
+    for header, rows in selected:
+        table_rows = [header, ["---"] * len(header), *rows]
+        tables.append("\n".join("| " + " | ".join(cells) + " |" for cells in table_rows))
     return (
         "### 本场挂载灵感碎片（Sparks Inbox）\n"
         "请将以下预先存入的画面/台词/微意象自然化入本场流动中，不要生硬打聚光灯：\n\n"
-        + _common.wrap_source(rel_str(sp_path), "\n".join(table_lines), drop_isolated=True, demote_by=0)
+        + _common.wrap_source(rel_str(sp_path), "\n\n".join(tables), demote_by=0)
     )
 
 
 def _ledger_scene_key(cell: str) -> tuple[int, str] | None:
-    s = cell.strip("`").strip()
-    if any(tok in s for tok in INIT_SCENE_TOKENS):
+    s = cell.strip().strip("`").strip()
+    if _common.SCENE_CODE_RE.fullmatch(s):
+        return _common.scene_sort_key(s)
+    if s in INIT_SCENE_TOKENS:
         return (0, "")
-    m = _common.SCENE_IN_CELL.search(s)
-    if m:
-        return _common.scene_sort_key(m.group(0))
-    return None
+    # 旧表常把“转交后”等说明放在场号旁边。单一场号仍可确定生效时间。
+    refs = {_common.scene_sort_key(ref) for ref in _common.SCENE_IN_CELL.findall(s)}
+    return refs.pop() if len(refs) == 1 else None
+
+
+_LEDGER_STAMP = re.compile(
+    r"^`?(S\d+[a-z]*|开场基线|初始|开场|基线)`?(?=$|[\s:：（(，,、。])", re.I
+)
+
+
+def ledger_view(raw: str, current_code: str | None) -> tuple[str, list[int]]:
+    """还原目标场状态，同时返回需要作者补录生效场次的行号。"""
+    lines = raw.splitlines()
+    cur = _common.scene_sort_key(current_code) if current_code else None
+    tables = dict(_common.md_table_ranges(lines))
+    pending: list[int] = []
+    out: list[str] = []
+    # 列表项可跨空行续写或嵌套。子项继承父项的可见性，显式场号可进一步推迟曝光。
+    parents: list[tuple[int, bool]] = []
+    fact_section = False
+    after_blank = True
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        end = tables.get(i)
+        if not stripped:
+            out.append(line)
+            after_blank = True
+            i += 1
+            continue
+
+        indent = _common._indent_width(line)
+        item = _common._LIST_ITEM_RE.match(line)
+        heading = _common.MD_HEADING_RE.match(line)
+        content = line[item.end():].strip() if item else stripped
+        stamp = _LEDGER_STAMP.match(content)
+        new_record = item or stamp or heading or end or after_blank or stripped in {"---", "***"}
+        while parents:
+            parent_indent, _ = parents[-1]
+            if indent > parent_indent or (indent == parent_indent and not new_record):
+                break
+            parents.pop()
+        hidden = bool(parents and parents[-1][1])
+        after_blank = False
+
+        if heading:
+            if len(heading[1]) <= 2:
+                fact_section = any(t in heading[2] for t in ("不可逆事实", "尾锚", "归档区"))
+        elif end is not None:
+            if not hidden:
+                block, undated = _ledger_table_view(lines[i:end], cur)
+                out.extend(block)
+                pending.extend(i + row + 1 for row in undated)
+            i = end
+            continue
+        elif stripped in {"---", "***"} or stripped.startswith(">"):
+            pass
+        else:
+            placeholder = content in {"（暂无）", "(暂无)", "暂无", "—"}
+            if stamp:
+                key = _ledger_scene_key(stamp[1])
+                hidden = hidden or (cur is not None and key is not None and key > cur)
+            elif not parents and (item or fact_section) and not placeholder:
+                pending.append(i + 1)
+                hidden = True
+            if item or stamp or (not parents and hidden):
+                parents.append((indent, hidden))
+        if not hidden:
+            out.append(line)
+        i += 1
+    return "\n".join(out), pending
+
+
+def _ledger_table_view(block: list[str], cur: tuple[int, str] | None) -> tuple[list[str], list[int]]:
+    header = _common.split_md_row(block[0])
+    scene_col = next((i for i, h in enumerate(header) if "场次" in h), None)
+    if scene_col is None:
+        return block, []
+    start = 2 if _common.is_md_sep(block[1]) else 1
+    is_entity_table = any(t in header[0] for t in ("道具", "人物", "物品"))
+    pending = []
+    visible = []
+    latest: dict[str, tuple[tuple[int, str], str]] = {}
+    for i, row in enumerate(block[start:], start):
+        cells = _common.split_md_row(row)
+        key = _ledger_scene_key(cells[scene_col]) if scene_col < len(cells) else None
+        if key is None:
+            if "【示例" not in row and any(v.strip() not in {"", "—", "-"} for v in cells[1:]):
+                pending.append(i)
+            continue
+        if cur is not None and key > cur:
+            continue
+        if is_entity_table:
+            entity = cells[0].strip().strip("`")
+            if entity not in latest or key >= latest[entity][0]:
+                latest[entity] = (key, row)
+        else:
+            visible.append(row)
+    if is_entity_table:
+        visible = [row for _, row in latest.values()]
+    return block[:start] + visible, pending
 
 
 def filter_ledger_for_scene(raw_ledger: str, current_code: str) -> str:
-    """
-    按目标场次还原账本历史状态：
-    1. 含“场次”列的道具/人物表：仅保留 `生效场次 <= current_code`（支持“初始”），
-       且对同一实体（第 0 列）仅保留不超过当前场次的最新一条状态；
-    2. 列表项（不可逆事实、近期尾锚、历史归档）：若行内标注的场次晚于当前场次，连同缩进续行一并过滤。
-    """
-    cur = _common.scene_sort_key(current_code)
-    lines = raw_ledger.splitlines()
-    out: list[str] = []
-    i = 0
-    in_fence = False
-    skip_item_indent: int | None = None
-
-    while i < len(lines):
-        line = lines[i]
-        if re.match(r"^\s*```", line):
-            in_fence = not in_fence
-            skip_item_indent = None
-            out.append(line)
-            i += 1
-            continue
-        if in_fence:
-            out.append(line)
-            i += 1
-            continue
-
-        # 表格块处理
-        if line.strip().startswith("|"):
-            skip_item_indent = None
-            block: list[str] = []
-            while i < len(lines) and lines[i].strip().startswith("|"):
-                block.append(lines[i])
-                i += 1
-            if len(block) < 2:
-                out.extend(block)
-                continue
-            header = _common.split_md_row(block[0])
-            has_sep = _common.is_md_sep(block[1])
-            body = block[2:] if has_sep else block[1:]
-            scol = next((k for k, h in enumerate(header) if "场次" in h), None)
-            rcols = {k for k, h in enumerate(header) if _common.ISOLATE_MARK in h}
-            if scol is None:
-                out.extend(block)
-                continue
-
-            is_entity_table = bool(header and any(tok in header[0] for tok in ("道具", "人物", "物品")))
-            kept: list[tuple[tuple[int, str], int, list[str]]] = []
-            for row_idx, ln in enumerate(body):
-                cells = _common.split_md_row(ln)
-                if scol >= len(cells):
-                    continue
-                key = _ledger_scene_key(cells[scol])
-                if key is None or key > cur:
-                    continue
-                if rcols:
-                    cells = ["（已隔离）" if k in rcols else c for k, c in enumerate(cells)]
-                kept.append((key, row_idx, cells))
-
-            if is_entity_table:
-                latest_by_entity: dict[str, tuple[tuple[int, str], int, list[str]]] = {}
-                order_keys: list[str] = []
-                for key, row_idx, cells in kept:
-                    ek = cells[0].strip("`").strip()
-                    prev = latest_by_entity.get(ek)
-                    if prev is None:
-                        order_keys.append(ek)
-                        latest_by_entity[ek] = (key, row_idx, cells)
-                    elif (key, row_idx) >= (prev[0], prev[1]):
-                        latest_by_entity[ek] = (key, row_idx, cells)
-                final_rows = [latest_by_entity[ek][2] for ek in order_keys]
-            else:
-                final_rows = [cells for _, _, cells in kept]
-
-            out.extend(block[:2] if has_sep else block[:1])
-            for cells in final_rows:
-                out.append("| " + " | ".join(cells) + " |")
-            continue
-
-        # 列表项处理（阻断未来场次事实与尾锚）
-        if skip_item_indent is not None:
-            if line.strip() and _common._indent_width(line) > skip_item_indent:
-                i += 1
-                continue
-            skip_item_indent = None
-
-        lm = _common._LIST_ITEM_RE.match(line)
-        if lm:
-            m_sc = _common.SCENE_IN_CELL.search(line)
-            if m_sc and _common.scene_sort_key(m_sc.group(0)) > cur:
-                skip_item_indent = len(lm.group(1))
-                i += 1
-                continue
-
-        out.append(line)
-        i += 1
-
-    return "\n".join(out)
+    body, pending = ledger_view(raw_ledger, current_code)
+    if pending:
+        print("提示：账本含未标生效场次的记录，已从本次组包暂缓引用。运行 project_status.py --doctor 查看补录位置。",
+              file=sys.stderr)
+    return body
 
 
 def read_filtered_ledger(scene_code: str) -> str:
@@ -439,7 +461,9 @@ def read_filtered_threads(scene_code: str, pin_ids: set[str]) -> str:
     if not th_path.exists():
         return "（尚未创建 `01_outline/threads.md`）"
     raw = _common.strip_comments(th_path.read_text(encoding="utf-8-sig"))
-    raw = _common.drop_isolated_sections(raw)
+    raw = _common.redact_isolated_table_columns(_common.drop_isolated_sections(raw))
+    if pin_ids:
+        _common.select_id_rows(raw, pin_ids, rel_str(th_path))
     filtered = _common.filter_scene_tables(
         raw,
         scene_code,
@@ -471,7 +495,8 @@ def read_filtered_lens(scene_code: str, mode: str) -> str:
 
 
 def build_packet(
-    scene_code: str, mode: str = "write", recent: int = 6, include_world: bool = True
+    scene_code: str, mode: str = "write", recent: int = 6, include_world: bool = True,
+    *, draft_raw: str | None = None,
 ) -> str:
     cfg = _common.load_config()
     card_path = _common.OUTLINE / "scenes" / f"{scene_code}.md"
@@ -480,14 +505,12 @@ def build_packet(
 
     draft_path = _common.DRAFTS / f"{scene_code}.md"
     review_draft_sha = ""
-    draft_raw = ""
     if mode == "review":
-        if not draft_path.exists():
-            raise FileNotFoundError(f"审稿模式要求正文草稿已存在，找不到：{draft_path}")
-        draft_raw = draft_path.read_text(encoding="utf-8-sig")
+        if draft_raw is None:
+            draft_raw = draft_path.read_text(encoding="utf-8-sig")
         if _common.count_prose_chars(draft_raw) == 0:
             raise ValueError(f"审稿模式要求正文包含有效内容，当前 `{draft_path}` 有效正文字数为 0")
-        review_draft_sha = _common.draft_sha256(draft_path)
+        review_draft_sha = _common.text_sha256(draft_raw)
 
     meta, card_body = _common.parse_frontmatter(card_path)
     line_id = meta.get("line", "A") or "A"
@@ -634,7 +657,7 @@ def main() -> int:
 
     _common.PACKETS.mkdir(parents=True, exist_ok=True)
     out_path = Path(args.out) if args.out else _common.PACKETS / f"{args.scene}_{args.mode}.md"
-    out_path.write_text(packet_txt, encoding="utf-8")
+    _common.atomic_write_text(out_path, packet_txt)
     print(f"已组装上下文包：{rel_str(out_path)}（约 {len(packet_txt):,} 字符）")
     return 0
 

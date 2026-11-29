@@ -43,12 +43,18 @@
 
 ---
 
+## 已有项目升级
+
+- **审稿。** 运行 `next_step.py S02` 后，按派发提示词中的输入、输出路径交卷，并保留“草稿版本”字段。草稿或审稿包内的设定变更后，在途报告须针对新版本重新提交。同一批收齐四份有效报告后，调度器会写回传统的 `05_reviews/S02_r1_*.md` 路径。需要撤回第二轮时运行 `next_step.py S02 --cancel-rereview`。
+- **门禁。** 升级后，旧门禁记录会显示 `STALE`。运行 `python 06_system/tools/audit_corpus.py --gate S02` 重算。出现待审核项时，核对输出中的来源与重合内容，再为该项填写 `--ack 规则:理由`。
+- **账本。** 对 `project_status.py --doctor` 报出的旧事实补录生效场次，例如 `- S02：钥匙已交还。`。开篇前已经成立的事实使用 `- 初始：……`。组包时只投放在目标场次已经生效的记录。
+
 ## 核心工具一览（`06_system/tools/`）
 
 | 脚本 | 职责 | 关键选项 |
 |---|---|---|
 | `_common.py` | 公共基础模块（支持 `NOVEL_ROOT` 指向任意项目根） | 规则深合并、派生出场次数、统一隔离解析 |
-| `next_step.py` | 状态驱动单场调度与提示词渲染 | `[SCENE]`, `--rereview` |
+| `next_step.py` | 状态驱动单场调度与提示词渲染 | `[SCENE]`, `--rereview`, `--cancel-rereview` |
 | `build_packet.py` | 写作包与审稿包组装（含 `<source>` 封装与防剧透） | `SCENE --mode write\|review`, `--no-world` |
 | `snapshot.py` | 标准化备份分流（AI 修订 / 人工改稿前 / 校准稿） | `TARGET --kind revision\|human\|calibration` |
 | `check_copy.py` | N-gram 查重（支持 `copy_allowlist.txt` 白名单） | `DRAFT`, `--n 10` |

@@ -22,9 +22,9 @@
 from __future__ import annotations
 
 import datetime
-import json
 import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,8 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import _common  # noqa: E402
+import _review_session  # noqa: E402
+from build_packet import build_packet  # noqa: E402
 
 REVIEW_ROLES: list[tuple[str, str]] = [
     ("continuity", "02_review_continuity.md"),
@@ -42,9 +44,17 @@ REVIEW_ROLES: list[tuple[str, str]] = [
 ]
 ROLE_FILE_MAP = dict(REVIEW_ROLES)
 
-VERDICT_RE = re.compile(r"结论\**[：:]\s*`?(PASS|REVISE)\b")
-REVIEW_SHA_RE = re.compile(r"(?:草稿版本|版本|draft_sha)\**[：:]\s*`?([0-9a-f]{8,64})\b", re.I)
-PACKET_SHA_RE = re.compile(r"<!--\s*review_draft_sha:\s*([0-9a-f]{8,64})\s*-->", re.I)
+_FIELD_START = r"^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?"
+_FIELD_SEP = r"(?:\*\*)?[ \t]*[：:](?:\*\*)?[ \t]*"
+VERDICT_RE = re.compile(
+    _FIELD_START + r"结论" + _FIELD_SEP
+    + r"(?:`|\*\*)?(PASS|REVISE)(?:`|\*\*)?[ \t]*(?:[（(][^\r\n]*[）)])?[。.]?[ \t]*$",
+    re.M,
+)
+REVIEW_SHA_RE = re.compile(
+    _FIELD_START + r"(?:草稿版本|版本|draft_sha)" + _FIELD_SEP + r"`?([0-9a-f]{8,64})`?[ \t]*$",
+    re.I | re.M,
+)
 
 REOPEN_GATE_STATES = {"-", "STALE", "HARD", "REVIEW", "ERR"}
 
@@ -71,103 +81,95 @@ def _render_template(
 def _write_prompt(filename: str, content: str) -> str:
     _common.PACKETS.mkdir(parents=True, exist_ok=True)
     p = _common.PACKETS / filename
-    p.write_text(content, encoding="utf-8")
+    _common.atomic_write_text(p, content)
     try:
         return str(p.relative_to(_common.ROOT)).replace("\\", "/")
     except ValueError:
         return str(p)
 
 
-def _generate_review_prompts(
-    scene: str, round_num: int, roles: list[str] | None = None, draft_sha: str = ""
-) -> list[str]:
+def _bind_review_paths(prompt: str, scene: str, number: int, entry: dict, role: str = "") -> str:
+    packet = entry.get("packet", f"07_packets/{scene}_review.md")
+    directory = "05_reviews" if "batch" not in entry else f"05_reviews/rounds/{scene}/{entry['batch']}"
+    if "batch" in entry and not role:
+        directory += "/accepted"
+    # 历史自定义模板使用固定相对路径。新模板的三个变量均展开为绝对路径。
+    prompt = prompt.replace(f"07_packets/{scene}_review.md", packet)
+    prompt = prompt.replace(f"05_reviews/{scene}_r{number}_", f"{directory}/{scene}_r{number}_")
+    prompt = prompt.replace("{REVIEW_PACKET}", (_common.ROOT / packet).as_posix())
+    prompt = prompt.replace("{REVIEW_REPORT_DIR}", (_common.ROOT / directory).as_posix())
+    if role:
+        report = _common.ROOT / directory / f"{scene}_r{number}_{role}.md"
+        prompt = prompt.replace("{REVIEW_REPORT}", report.as_posix())
+    return prompt
+
+
+def _generate_review_prompts(scene: str, number: int, roles: list[str], entry: dict) -> list[str]:
     pdir = _prompts_dir()
-    common_txt = (pdir / "_review_common.md").read_text(encoding="utf-8-sig")
-    target_roles = roles if roles is not None else [r for r, _ in REVIEW_ROLES]
-    written: list[str] = []
-    for role in target_roles:
-        role_file = ROLE_FILE_MAP[role]
-        role_txt = (pdir / role_file).read_text(encoding="utf-8-sig")
-        combined = common_txt.strip() + "\n\n---\n\n" + role_txt.strip() + "\n"
-        rendered = _render_template(
-            combined, scene=scene, role=role, round_num=round_num, draft_sha=draft_sha
+    common = (pdir / "_review_common.md").read_text(encoding="utf-8-sig")
+    review_dir = _common.REVIEWS / "rounds" / scene / entry["batch"]
+    review_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for role in roles:
+        role_text = (pdir / ROLE_FILE_MAP[role]).read_text(encoding="utf-8-sig")
+        prompt = _render_template(
+            common.strip() + "\n\n---\n\n" + role_text.strip() + "\n",
+            scene=scene, role=role, round_num=number, draft_sha=entry["dispatched_sha"],
         )
-        rel = _write_prompt(f"{scene}_r{round_num}_{role}_prompt.md", rendered)
-        written.append(rel)
+        prompt = _bind_review_paths(prompt, scene, number, entry, role)
+        if "{DRAFT_SHA}" not in common:
+            prompt += f"\n请在审稿单中写入本轮的版本字段：草稿版本：`{entry['dispatched_sha']}`。\n"
+        written.append(_write_prompt(f"{scene}_r{number}_{role}_prompt.md", prompt))
     return written
 
 
-def _review_state_path(scene: str) -> Path:
-    return _common.REVIEWS / f"{scene}_review_state.json"
-
-
-def _load_review_state(scene: str) -> dict[str, Any]:
-    p = _review_state_path(scene)
-    if not p.exists():
-        return {"scene": scene, "active_round": 1, "rounds": {}}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8-sig"))
-        if isinstance(data, dict):
-            data.setdefault("rounds", {})
-            return data
-    except Exception:
-        pass
-    return {"scene": scene, "active_round": 1, "rounds": {}}
-
-
-def _save_review_state(scene: str, state: dict[str, Any]) -> None:
-    _common.REVIEWS.mkdir(parents=True, exist_ok=True)
-    _review_state_path(scene).write_text(
-        json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-
-
-def _packet_review_sha(scene: str) -> str | None:
-    pkt = _common.PACKETS / f"{scene}_review.md"
-    if not pkt.exists():
-        return None
-    m = PACKET_SHA_RE.search(pkt.read_text(encoding="utf-8-sig"))
-    return m.group(1).lower() if m else None
-
-
-def _parse_round_reviews(
-    scene: str, round_num: int
-) -> tuple[list[str], dict[str, str], list[str], dict[str, str]]:
-    """返回 (missing_roles, verdicts_by_role, malformed_files, review_shas_by_role)"""
-    missing: list[str] = []
-    verdicts: dict[str, str] = {}
-    malformed: list[str] = []
-    shas: dict[str, str] = {}
+def _parse_reviews(scene: str, number: int, directory: Path):
+    """一次读取每份审稿单，验收与归档共用同一份内容。"""
+    texts, verdicts, shas, malformed = {}, {}, {}, []
     for role, _ in REVIEW_ROLES:
-        rpath = _common.REVIEWS / f"{scene}_r{round_num}_{role}.md"
-        if not rpath.exists():
-            missing.append(role)
+        path = directory / f"{scene}_r{number}_{role}.md"
+        if not path.is_file():
             continue
-        txt = rpath.read_text(encoding="utf-8-sig")
-        m = VERDICT_RE.search(txt)
-        if not m:
-            malformed.append(f"05_reviews/{rpath.name}")
+        text = path.read_text(encoding="utf-8-sig")
+        lines = text.strip().splitlines()
+        # 允许整份报告以 Markdown 代码块交卷，同时跳过正文中引用的格式示例。
+        wrapper = re.fullmatch(r"(`{3,}|~{3,})(?:markdown|md)?", lines[0].strip(), re.I) if lines else None
+        if wrapper and len(lines) >= 2 and lines[-1].strip() == wrapper[1]:
+            lines = lines[1:-1]
+        fenced = _common.fenced_line_numbers(lines)
+        fields = "\n".join(line for i, line in enumerate(lines) if i not in fenced)
+        decisions = VERDICT_RE.findall(fields)
+        versions = REVIEW_SHA_RE.findall(fields)
+        if len(decisions) != 1 or len(versions) > 1:
+            malformed.append(str(path))
             continue
-        verdicts[role] = m.group(1)
-        ms = REVIEW_SHA_RE.search(txt)
-        if ms:
-            shas[role] = ms.group(1).lower()
-    return missing, verdicts, malformed, shas
+        texts[role] = text
+        verdicts[role] = decisions[0]
+        if versions:
+            shas[role] = versions[0].lower()
+    return texts, verdicts, shas, malformed
 
 
-def _calibration_lock_info(cfg: dict[str, Any]) -> tuple[list[str], bool]:
-    cal_scenes = [str(s).strip() for s in cfg.get("calibration_scenes", []) if str(s).strip()]
+def _scene_name(code: str, names: set[str]) -> str:
+    if code in names:
+        return code
+    matches = [name for name in names if name.casefold() == code.casefold()]
+    return matches[0] if len(matches) == 1 else code
+
+
+def _calibration_lock_info(cfg: dict[str, Any], names: set[str]) -> tuple[list[str], bool]:
+    cal_scenes = [_scene_name(str(s).strip(), names) for s in cfg.get("calibration_scenes", []) if str(s).strip()]
     cal_approved = bool(cfg.get("calibration_approved", False))
     return cal_scenes, cal_approved
 
 
-def _needs_attention(scene: str, meta: dict[str, str], cfg: dict[str, Any], rules: dict[str, Any]) -> bool:
+def _needs_attention(scene: str, meta: dict[str, str], context: _common.GateContext) -> bool:
     """未完成的场次，或已完成但门禁缺失/过期/未通过的场次，均需要处理。"""
     if meta.get("status", "").strip().lower() != "done":
         return True
     if not (_common.DRAFTS / f"{scene}.md").exists():
-        return False
-    return _common.gate_status(scene, cfg=cfg, rules=rules) in REOPEN_GATE_STATES
+        return True
+    return _common.gate_status(scene, context=context) in REOPEN_GATE_STATES
 
 
 def select_target_scene(cfg: dict[str, Any], rules: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -181,7 +183,8 @@ def select_target_scene(cfg: dict[str, Any], rules: dict[str, Any]) -> tuple[str
         )
 
     card_map = {sc: (path, meta) for sc, path, meta in cards}
-    cal_scenes, cal_approved = _calibration_lock_info(cfg)
+    context = _common.GateContext(rules, cards)
+    cal_scenes, cal_approved = _calibration_lock_info(cfg, set(card_map))
 
     if cal_scenes and not cal_approved:
         for sc in cal_scenes:
@@ -192,7 +195,7 @@ def select_target_scene(cfg: dict[str, Any], rules: dict[str, Any]) -> tuple[str
                     f"project_config.json 中配置的校准场次 `{sc}` 在 01_outline/scenes/ 中不存在，请先补齐场景卡。",
                 )
             _, meta = card_map[sc]
-            if _needs_attention(sc, meta, cfg, rules):
+            if _needs_attention(sc, meta, context):
                 return sc, None
         return (
             None,
@@ -206,7 +209,7 @@ def select_target_scene(cfg: dict[str, Any], rules: dict[str, Any]) -> tuple[str
         )
 
     for sc, _, meta in cards:
-        if _needs_attention(sc, meta, cfg, rules):
+        if _needs_attention(sc, meta, context):
             return sc, None
 
     return (
@@ -233,8 +236,10 @@ def _gate_step(scene: str, draft_path: Path, cfg: dict[str, Any], rules: dict[st
             cur_sha = _common.draft_sha256(draft_path)
             if gate_data and gate_data.get("draft_sha") != cur_sha:
                 reason = "草稿内容已变动，原门禁记录已过期（STALE）"
+            elif gate_data and gate_data.get("context_version") != _common.GATE_CONTEXT_VERSION:
+                reason = "原记录使用旧版门禁指纹，请重验一次以迁移记录（STALE）"
             else:
-                reason = "规则配置、校准样本或前序语料已变更，原门禁记录已过期（STALE）"
+                reason = "门禁依赖已改变，请复核有效规则、校准基线、前序场次或全库查重结果（STALE）"
         print(f"=== 下一步：[{scene}] 运行硬门禁验收（gate）===")
         print(f"原因：{reason}")
         print("建议执行命令：")
@@ -273,119 +278,122 @@ def _gate_step(scene: str, draft_path: Path, cfg: dict[str, Any], rules: dict[st
     return False
 
 
-def _evaluate_review_round(
-    scene: str, round_num: int, cur_sha: str, state: dict[str, Any]
-) -> tuple[str, list[str], dict[str, str], list[str], str | None]:
-    """
-    评估指定轮次的盲审状态：
-    返回 (status, need_roles, verdicts, malformed_files, stale_reason)
-    status 取值：'malformed' | 'incomplete' | 'stale' | 'complete'
-    """
-    missing, verdicts, malformed, shas = _parse_round_reviews(scene, round_num)
-    if malformed:
-        return "malformed", [], verdicts, malformed, None
+def _legacy_completed_sha(scene: str, number: int, entry: dict, cur_sha: str) -> str | None:
+    """仅迁移已经验收的旧轮次，或有该轮修订备份、当前门禁等下游记录的旧项目。"""
+    if entry.get("completed_sha"):
+        return entry["completed_sha"]
+    if entry:  # 旧版仍在途的派发需要重新验收。
+        return None
+    backup = _common.DRAFTS / f"{scene}.r{number}.md"
+    if backup.is_file():
+        return _common.draft_sha256(backup)
+    if number == 1:
+        gate = _common.load_gate(scene) or {}
+        if (gate.get("draft_sha") == cur_sha and type(gate.get("result")) is int
+                and gate["result"] in (0, 1, 2)):
+            return cur_sha
+    return None
 
-    r_key = str(round_num)
-    r_state = state.get("rounds", {}).get(r_key, {})
-    rev_backup = _common.DRAFTS / f"{scene}.r{round_num}.md"
-    has_post_review_flow = (
-        bool(r_state.get("completed_sha"))
-        or rev_backup.exists()
-        or (_common.REVIEWS / f"{scene}_gate.json").exists()
-        or (_common.REVIEWS / f"{scene}_lead.md").exists()
-        or (_common.DRAFTS / f"{scene}.pre_human.md").exists()
-    )
 
-    # 若四份审稿单齐全且已经进入合法的下游流程（已记录完成 / 已登记修订备份 / 已进门禁或主编审录）
-    if not missing and has_post_review_flow:
-        if rev_backup.exists():
-            backup_sha = _common.draft_sha256(rev_backup)
-            bad_rev_shas = [r for r, s in shas.items() if s != backup_sha]
-            if bad_rev_shas and not r_state.get("completed_sha"):
-                return (
-                    "stale",
-                    bad_rev_shas,
-                    verdicts,
-                    [],
-                    f"审稿单版本与修订前备份 {rev_backup.name}({backup_sha}) 不一致",
-                )
-        return "complete", [], verdicts, [], None
+def _review_round(scene: str, number: int, raw: str, cur_sha: str, state: dict,
+                  cancel_if_incomplete: bool = False) -> tuple[int | None, dict]:
+    """返回需要停留的退出码，或返回已验收的本轮结论。"""
+    rounds = state["rounds"]
+    key = str(number)
+    entry = rounds.get(key, {})
+    completed = entry.get("completed_sha")
+    if completed and entry.get("verdicts"):
+        gate = _common.load_gate(scene) or {}
+        if gate.get("draft_sha") == completed and type(gate.get("result")) is int and gate["result"] in (0, 1, 2):
+            if not entry.get("gate_seen"):
+                entry["gate_seen"] = True
+                _review_session.save(scene, state)
+        if entry.get("gate_seen"):
+            return None, entry["verdicts"]
+        baselines = [_common.DRAFTS / f"{scene}.pre_human.md"]
+        if "REVISE" in entry["verdicts"].values():
+            baselines.append(_common.DRAFTS / f"{scene}.r{number}.md")
+            if "batch" in entry:
+                baselines.append(_common.REVIEWS / "rounds" / scene / entry["batch"] / "before_revision.md")
+        if any(path.is_file() and _common.draft_sha256(path) == completed for path in baselines):
+            return None, entry["verdicts"]
+        if "batch" not in entry and cur_sha == completed:
+            return None, entry["verdicts"]
 
-    dispatched_sha = r_state.get("dispatched_sha") or _packet_review_sha(scene)
-    stale_roles: list[str] = []
-    stale_reason: str | None = None
+    roles = [role for role, _ in REVIEW_ROLES]
+    if not entry.get("batch") and not entry.get("verdicts"):
+        legacy_sha = _legacy_completed_sha(scene, number, entry, cur_sha)
+        if legacy_sha:
+            _, verdicts, shas, bad = _parse_reviews(scene, number, _common.REVIEWS)
+            if not bad and len(verdicts) == len(roles) and all(sha == legacy_sha for sha in shas.values()):
+                rounds[key] = {"completed_sha": legacy_sha, "verdicts": verdicts}
+                _review_session.save(scene, state)
+                return None, verdicts
 
-    if dispatched_sha and dispatched_sha != cur_sha:
-        # 派发包/本轮基线对应旧稿，现稿已变 -> 所有未标明为 cur_sha 的已交审稿单均已过期
-        for role, _ in REVIEW_ROLES:
-            if role not in missing and shas.get(role) != cur_sha:
-                stale_roles.append(role)
-        if stale_roles:
-            stale_reason = f"草稿已从 {dispatched_sha} 变更为 {cur_sha}，旧版审稿单不得放行新稿"
+    packet = build_packet(scene, mode="review", draft_raw=raw)
+    fingerprint = _common.text_sha256(packet)
+    changed = entry.get("packet_sha") != fingerprint
+    if not changed and completed == cur_sha and entry.get("verdicts"):
+        return None, entry["verdicts"]
+    if changed:
+        stale = bool(entry and not entry.get("cancelled"))
+        entry = {
+            "batch": uuid.uuid4().hex,
+            "dispatched_sha": cur_sha,
+            "packet_sha": fingerprint,
+            "packet": f"07_packets/{scene}_review_{fingerprint}.md",
+            "dispatched_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        }
+        rounds[key] = entry
+        state["active_round"] = number
     else:
-        for role, r_sha in shas.items():
-            if r_sha != cur_sha:
-                stale_roles.append(role)
-        if stale_roles:
-            stale_reason = f"部分审稿单标注的草稿版本与当前草稿 {cur_sha} 不一致"
+        stale = False
 
-    need_roles = [r for r, _ in REVIEW_ROLES if r in missing or r in stale_roles]
-    if need_roles:
-        st = "stale" if stale_roles and not missing else "incomplete"
-        return st, need_roles, verdicts, [], stale_reason
+    # 同版本的全部派发共享不可变输入。标准路径保留最新审稿包，便于人工查看。
+    _common.PACKETS.mkdir(parents=True, exist_ok=True)
+    for path in (_common.ROOT / entry["packet"], _common.PACKETS / f"{scene}_review.md"):
+        if not path.exists() or path.read_text(encoding="utf-8-sig") != packet:
+            _common.atomic_write_text(path, packet)
+    directory = _common.REVIEWS / "rounds" / scene / entry["batch"]
+    texts, verdicts, shas, bad = _parse_reviews(scene, number, directory)
+    needed = [role for role in roles if shas.get(role) != cur_sha]
+    if cancel_if_incomplete and needed:
+        rounds[key] = {"cancelled": True}
+        state["active_round"] = 1
+        _review_session.save(scene, state)
+        print(f"已取消 {scene} 尚未收齐的第 2 轮复审。")
+        return None, {}
+    if bad:
+        print(f"错误：第 {number} 轮审稿单格式不符（无法解析结论）：{', '.join(bad)}", file=sys.stderr)
+        return 1, {}
+    if not needed:
+        # 先发布原有接口的审稿单，全部成功后再登记验收，以便写入中断后安全重试。
+        accepted_dir = directory / "accepted"
+        accepted_dir.mkdir(exist_ok=True)
+        for role, text in texts.items():
+            name = f"{scene}_r{number}_{role}.md"
+            _common.atomic_write_text(accepted_dir / name, text)
+            _common.atomic_write_text(_common.REVIEWS / name, text)
+        entry.update(completed_sha=cur_sha, verdicts=verdicts, pending_roles=[])
+        _review_session.save(scene, state)
+        return None, verdicts
 
-    return "complete", [], verdicts, [], None
-
-
-def _dispatch_review_round(
-    scene: str,
-    round_num: int,
-    need_roles: list[str],
-    cur_sha: str,
-    state: dict[str, Any],
-    stale_reason: str | None = None,
-    is_new_rereview: bool = False,
-) -> int:
-    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
-    state["active_round"] = round_num
-    state.setdefault("rounds", {})[str(round_num)] = {
-        "dispatched_sha": cur_sha,
-        "dispatched_at": now_iso,
-        "pending_roles": need_roles,
-        "completed_sha": None,
-    }
-    _save_review_state(scene, state)
-
-    prompts = _generate_review_prompts(scene, round_num, roles=need_roles, draft_sha=cur_sha)
-    pkt_sha = _packet_review_sha(scene)
-    need_rebuild_pkt = pkt_sha != cur_sha
-
-    title = (
-        f"发起第 {round_num} 轮四维复审（review_r{round_num}）"
-        if is_new_rereview
-        else f"第 {round_num} 轮盲审（review_r{round_num}）"
-    )
-    print(f"=== 下一步：[{scene}] {title} ===")
+    if changed or entry.get("pending_roles") != needed:
+        entry["pending_roles"] = needed
+        _review_session.save(scene, state)
+    prompts = _generate_review_prompts(scene, number, needed, entry)
+    print(f"=== 下一步：[{scene}] 第 {number} 轮盲审（review_r{number}）===")
     print(f"当前待审草稿版本（draft_sha）：{cur_sha}")
-    if stale_reason:
-        print(f"⚠️ 版本失效原因：{stale_reason}，必须基于新版正文重建审稿包并重新盲审。")
-    print(f"待派发审稿角色（共 {len(need_roles)} 位）：{', '.join(need_roles)}")
-    print("建议执行命令：")
-    step_idx = 1
-    if round_num == 1 and len(need_roles) == len(REVIEW_ROLES):
-        print(f"  {step_idx}. python 06_system/tools/check_copy.py 03_drafts/{scene}.md")
-        step_idx += 1
-    if need_rebuild_pkt:
-        print(f"  {step_idx}. python 06_system/tools/build_packet.py {scene} --mode review")
-        step_idx += 1
-    else:
-        print(f"  （审稿包 `07_packets/{scene}_review.md` 已对应当前版本 {cur_sha}，无需重建）")
-    print(f"  {step_idx}. 派发以下 {len(prompts)} 位隔离审稿子代理（novel-reviewer），提示词已生成：")
-    for pr in prompts:
-        print(f"     - {pr}")
-    if round_num == 2:
-        print(f"  （如需取消本轮复审，请运行：python 06_system/tools/next_step.py {scene} --cancel-rereview）")
-    return 0
+    if stale:
+        print("版本失效原因：正文或审稿材料已更新，请使用本批次的新审稿包。")
+    print(f"待派发审稿角色（共 {len(needed)} 位）：{', '.join(needed)}")
+    if number == 1 and len(needed) == len(roles):
+        print(f"请先执行：python 06_system/tools/check_copy.py 03_drafts/{scene}.md")
+    for prompt in prompts:
+        print(f"  - {prompt}")
+    if number == 2:
+        print(f"如需取消本轮复审，请运行：python 06_system/tools/next_step.py {scene} --cancel-rereview")
+    return 0, {}
 
 
 def inspect_scene(
@@ -395,8 +403,11 @@ def inspect_scene(
     rereview: bool = False,
     cancel_rereview: bool = False,
 ) -> int:
-    card_path = _common.OUTLINE / "scenes" / f"{scene}.md"
-    if not card_path.exists():
+    card_dir = _common.OUTLINE / "scenes"
+    names = {p.stem for p in card_dir.glob("*.md") if _common.SCENE_CODE_RE.fullmatch(p.stem)}
+    scene = _scene_name(scene, names)
+    card_path = card_dir / f"{scene}.md"
+    if scene not in names:
         print(f"错误：找不到场景卡 `01_outline/scenes/{scene}.md`", file=sys.stderr)
         return 3
 
@@ -406,7 +417,7 @@ def inspect_scene(
     draft_path = _common.DRAFTS / f"{scene}.md"
 
     # 显式选场与自动选场共用校准资格锁（#09）：审批前仅查看普通场次状态，不生成任何执行提示词
-    cal_scenes, cal_approved = _calibration_lock_info(cfg)
+    cal_scenes, cal_approved = _calibration_lock_info(cfg, names)
     if cal_scenes and not cal_approved and scene not in cal_scenes:
         gs = _common.gate_status(scene, cfg=cfg, rules=rules)
         print(f"=== 只读状态：[{scene}] 受校准审批锁阻断（calibration_locked）===")
@@ -420,8 +431,11 @@ def inspect_scene(
         return 1
 
     if status == "done":
+        if not draft_path.is_file():
+            print(f"错误：{scene} 已标记 done，正文 {draft_path} 缺失。请恢复该文件或纠正场景卡状态。", file=sys.stderr)
+            return 1
         gs = _common.gate_status(scene, cfg=cfg, rules=rules)
-        if draft_path.exists() and gs in REOPEN_GATE_STATES:
+        if gs in REOPEN_GATE_STATES:
             print(
                 f"注意：{scene} 已标记 done，但门禁状态为 `{gs}`"
                 "（可能原因：缺失 gate.json、人工/主编改稿，或规则/前序语料已变更）。"
@@ -445,81 +459,83 @@ def inspect_scene(
         print(f"  2. 把 `{prompt_rel}` 的内容作为任务交给干净写手子代理（novel-writer）")
         return 0
 
-    cur_sha = _common.draft_sha256(draft_path)
-    state = _load_review_state(scene)
+    try:
+        with _review_session.scene_lock(scene):
+            return _inspect_draft(scene, cfg, rules, meta, draft_path, rereview, cancel_rereview)
+    except (ValueError, OSError, _common.ConfigError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 3
 
-    if cancel_rereview:
-        r2_info = state.get("rounds", {}).get("2")
-        if r2_info and not r2_info.get("completed_sha"):
-            state["rounds"].pop("2", None)
-            state["active_round"] = 1
-            _save_review_state(scene, state)
-            print(f"已取消 {scene} 尚未完成的第 2 轮复审。")
-        else:
-            print(f"{scene} 当前没有可取消的在途第 2 轮复审。")
 
-    # 2. 评估第 1 轮四维盲审（含在途版本校验与缺员单派）
-    r1_status, r1_need, verdicts_r1, bad_r1, r1_stale_reason = _evaluate_review_round(
-        scene, 1, cur_sha, state
-    )
-    if r1_status == "malformed":
-        print(f"错误：审稿单格式不符（无法解析 `结论：PASS/REVISE`）：{', '.join(bad_r1)}", file=sys.stderr)
-        return 1
-    if r1_status in ("incomplete", "stale"):
-        return _dispatch_review_round(
-            scene, 1, r1_need, cur_sha, state, stale_reason=r1_stale_reason
-        )
+def _inspect_draft(scene: str, cfg: dict, rules: dict, meta: dict, draft_path: Path,
+                   rereview: bool, cancel_rereview: bool) -> int:
+    pdir = _prompts_dir()
+    raw = draft_path.read_text(encoding="utf-8-sig")
+    cur_sha = _common.text_sha256(raw)
+    state = _review_session.load(scene)
+    rounds = state["rounds"]
+    old_r2_files = any((_common.REVIEWS / f"{scene}_r2_{role}.md").exists() for role, _ in REVIEW_ROLES)
+    r2 = rounds.get("2", {})
+    active_r2 = not r2.get("cancelled") and (bool(r2) or state["active_round"] == 2 or old_r2_files)
+    if cancel_rereview and not active_r2:
+        print(f"{scene} 当前没有可取消的在途第 2 轮复审。")
 
-    # 第 1 轮首次完成时落盘 completed_sha（仅当尚无修订备份时记录 cur_sha）
-    if not state.get("rounds", {}).get("1", {}).get("completed_sha"):
-        rev1_backup = _common.DRAFTS / f"{scene}.r1.md"
-        done_sha = _common.draft_sha256(rev1_backup) if rev1_backup.exists() else cur_sha
-        state.setdefault("rounds", {}).setdefault("1", {})["completed_sha"] = done_sha
-        state["rounds"]["1"]["pending_roles"] = []
-        _save_review_state(scene, state)
-
-    # 3. 检查是否已有第 2 轮审稿进行中（磁盘存在 r2 审稿单，或持久化状态 active_round == 2）
-    r2_files_exist = any((_common.REVIEWS / f"{scene}_r2_{role}.md").exists() for role, _ in REVIEW_ROLES)
-    r2_persisted = state.get("active_round") == 2 or "2" in state.get("rounds", {})
     latest_round = 1
-    latest_verdicts = verdicts_r1
-
-    if r2_files_exist or r2_persisted:
-        r2_status, r2_need, verdicts_r2, bad_r2, r2_stale_reason = _evaluate_review_round(
-            scene, 2, cur_sha, state
-        )
-        if r2_status == "malformed":
-            print(f"错误：第 2 轮审稿单格式不符（无法解析 `结论：PASS/REVISE`）：{', '.join(bad_r2)}", file=sys.stderr)
-            return 1
-        if r2_status in ("incomplete", "stale"):
-            return _dispatch_review_round(
-                scene, 2, r2_need, cur_sha, state, stale_reason=r2_stale_reason
-            )
-        if not state.get("rounds", {}).get("2", {}).get("completed_sha"):
-            rev2_backup = _common.DRAFTS / f"{scene}.r2.md"
-            done_sha2 = _common.draft_sha256(rev2_backup) if rev2_backup.exists() else cur_sha
-            state.setdefault("rounds", {}).setdefault("2", {})["completed_sha"] = done_sha2
-            state["rounds"]["2"]["pending_roles"] = []
-            _save_review_state(scene, state)
-        latest_round = 2
-        latest_verdicts = verdicts_r2
+    result, latest_verdicts = _review_round(scene, 1, raw, cur_sha, state)
+    if result is not None:
+        return result
+    if active_r2:
+        result, review_verdicts = _review_round(scene, 2, raw, cur_sha, state, cancel_if_incomplete=cancel_rereview)
+        if result is not None:
+            return result
+        if review_verdicts:
+            latest_round = 2
+            latest_verdicts = review_verdicts
+            if cancel_rereview:
+                print(f"{scene} 的第 2 轮有效审稿单已收齐，已保留本轮结论。")
 
     # 4. 最新一轮存在 REVISE，且修订尚未落笔 -> 修订
+    accepted = rounds[str(latest_round)]
     rev_backup = _common.DRAFTS / f"{scene}.r{latest_round}.md"
+    if ("REVISE" in latest_verdicts.values() and rev_backup.exists()
+            and _common.draft_sha256(rev_backup) != accepted["completed_sha"]):
+        # 保留其他版本的原始快照，在本次批次内保存当前验收稿。
+        if "batch" not in accepted:
+            print(f"错误：{rev_backup} 与本轮验收版本不符，请恢复对应版本的修订快照。", file=sys.stderr)
+            return 1
+        rev_backup = _common.REVIEWS / "rounds" / scene / accepted["batch"] / "before_revision.md"
+        if not rev_backup.exists() and cur_sha == accepted["completed_sha"]:
+            _common.atomic_write_text(rev_backup, raw)
     backup_exists = rev_backup.exists()
-    revision_landed = backup_exists and _common.draft_sha256(rev_backup) != cur_sha
+    revision_landed = (backup_exists and cur_sha != accepted["completed_sha"]
+                       and _common.draft_sha256(rev_backup) == accepted["completed_sha"])
     if "REVISE" in latest_verdicts.values() and not revision_landed:
+        if "packet" not in accepted:
+            # 旧项目只保存通用审稿包；新工作区可能没有复制这些临时文件。
+            _write_prompt(f"{scene}_review.md", build_packet(scene, mode="review", draft_raw=raw))
+        if "packet" in accepted and not (_common.ROOT / accepted["packet"]).is_file():
+            # 临时包可能在换机后消失。只恢复能按验收指纹还原的输入。
+            packet = build_packet(scene, mode="review", draft_raw=raw)
+            if _common.text_sha256(packet) != accepted["packet_sha"]:
+                print("已验收的审稿包缺失，当前审稿材料也已变动，重新派发本轮盲审。")
+                # 这是已知需要重审的活跃会话，不能从原有审稿单恢复旧轮次。
+                rounds[str(latest_round)] = {"redispatch": True}
+                result, _ = _review_round(scene, latest_round, raw, cur_sha, state)
+                return result if result is not None else 0
+            _common.atomic_write_text(_common.ROOT / accepted["packet"], packet)
         reviser_tpl = (pdir / "06_reviser.md").read_text(encoding="utf-8-sig")
+        prompt = _render_template(reviser_tpl, scene=scene, round_num=latest_round, draft_sha=cur_sha)
+        prompt = prompt.replace(f"03_drafts/{scene}.r{latest_round}.md", rev_backup.relative_to(_common.ROOT).as_posix())
         prompt_rel = _write_prompt(
             f"{scene}_revise_r{latest_round}_prompt.md",
-            _render_template(reviser_tpl, scene=scene, round_num=latest_round, draft_sha=cur_sha),
+            _bind_review_paths(prompt, scene, latest_round, accepted),
         )
         need_fix_roles = [r for r, v in latest_verdicts.items() if v == "REVISE"]
         print(f"=== 下一步：[{scene}] 第 {latest_round} 轮合并修订（revise_r{latest_round}）===")
         print(f"提出 REVISE 的审稿角色：{', '.join(need_fix_roles)}")
         if backup_exists:
             print(
-                f"备份 `03_drafts/{rev_backup.name}` 已存在，但草稿与备份完全相同：修订尚未落笔，"
+                f"备份 `{rev_backup.relative_to(_common.ROOT).as_posix()}` 已存在，但草稿与备份完全相同：修订尚未落笔，"
                 "请（重新）派发修订者。"
             )
             print("建议执行命令：")
@@ -532,14 +548,9 @@ def inspect_scene(
 
     # 5. 第 1 轮已修订且调度显式请求 --rereview -> 持久化发起第 2 轮复审
     if rereview and latest_round < 2 and revision_landed:
-        return _dispatch_review_round(
-            scene,
-            2,
-            [r for r, _ in REVIEW_ROLES],
-            cur_sha,
-            state,
-            is_new_rereview=True,
-        )
+        result, _ = _review_round(scene, 2, raw, cur_sha, state)
+        if result is not None:
+            return result
 
     # 6. 门禁验收（检查 gate.json 是否存在、草稿与上下文均未过期且已通过）
     if _gate_step(scene, draft_path, cfg, rules):
@@ -588,8 +599,9 @@ def main() -> int:
     _common.setup_stdout()
     ap = _common.FrameworkArgumentParser(description="Deduce next workflow step and render prompts for a scene.")
     ap.add_argument("scene", nargs="?", help="Optional explicit scene code, e.g. S03")
-    ap.add_argument("--rereview", action="store_true", help="Request persistent round-2 blind review after round-1 revision")
-    ap.add_argument("--cancel-rereview", action="store_true", help="Cancel an incomplete round-2 rereview session")
+    review_flags = ap.add_mutually_exclusive_group()
+    review_flags.add_argument("--rereview", action="store_true", help="Request persistent round-2 blind review after round-1 revision")
+    review_flags.add_argument("--cancel-rereview", action="store_true", help="Cancel an incomplete round-2 rereview session")
     args = ap.parse_args()
 
     try:

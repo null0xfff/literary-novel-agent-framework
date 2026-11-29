@@ -136,8 +136,14 @@ def collect_chapters(cfg: dict, include_drafts: bool = False) -> tuple[list[dict
     missing_done: list[str] = []
 
     for code, _, meta in cards:
-        st = meta.get("status", "pending").strip().lower()
+        st = meta.get("status", "").strip().lower()
         dpath = _common.DRAFTS / f"{code}.md"
+        if not st and not include_drafts:
+            raise ValueError(f"场景卡 {code} 缺少可识别的 status；请检查文件头，再导出定稿。")
+        if st != "done" and not include_drafts:
+            if dpath.exists():
+                skipped.append(f"{code}({st})")
+            continue
         has_valid_draft = False
         raw = ""
         body = ""
@@ -151,15 +157,10 @@ def collect_chapters(cfg: dict, include_drafts: bool = False) -> tuple[list[dict
                 missing_done.append(code)
                 continue
             chapters.append(_make_chapter_entry(code, body, raw, cfg))
+        elif has_valid_draft:
+            chapters.append(_make_chapter_entry(code, body, raw, cfg))
         else:
-            if include_drafts:
-                if has_valid_draft:
-                    chapters.append(_make_chapter_entry(code, body, raw, cfg))
-                else:
-                    skipped.append(f"{code}({st},无稿)")
-            else:
-                if dpath.exists():
-                    skipped.append(f"{code}({st})")
+            skipped.append(f"{code}({st or '状态未知'},无稿)")
 
     # 预览模式下也兼容没有任何场卡但存在于 03_drafts/ 的孤立草稿
     if include_drafts and _common.DRAFTS.exists():
@@ -194,17 +195,40 @@ def _replace_with_retry(src: Path, dst: Path, retries: int = 12, delay: float = 
             time.sleep(delay * (attempt + 1))
 
 
-def _atomic_write_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        _replace_with_retry(tmp_path, target)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+def _publish(staged: list[Path], out_dir: Path) -> None:
+    """持锁时先备份旧文件。某项替换失败时恢复本轮已发布的文件。"""
+    with _common.file_lock(out_dir / ".export.lock"):
+        backup_dir = staged[0].parent / "previous"
+        backup_dir.mkdir()
+        for item in staged:
+            target = out_dir / item.name
+            if target.exists():
+                shutil.copy2(target, backup_dir / item.name)
+        published: list[Path] = []
+        try:
+            for item in staged:
+                target = out_dir / item.name
+                _replace_with_retry(item, target)
+                published.append(target)
+        except OSError as publish_error:
+            recovery_errors: list[str] = []
+            for target in reversed(published):
+                backup = backup_dir / target.name
+                try:
+                    if backup.exists():
+                        _replace_with_retry(backup, target)
+                    else:
+                        target.unlink()
+                except OSError as exc:
+                    recovery_errors.append(f"{target.name}：{exc}")
+            if recovery_errors:
+                recovery_dir = out_dir / (staged[0].parent.name + "_recovery")
+                backup_dir.rename(recovery_dir)
+                raise OSError(
+                    f"发布中止，部分文件未能恢复（{'；'.join(recovery_errors)}）。"
+                    f"可用的上版文件已保存在 {recovery_dir}"
+                ) from publish_error
+            raise
 
 
 def export_txt(cfg: dict, chapters: list[dict], out_txt: Path) -> None:
@@ -224,7 +248,7 @@ def export_txt(cfg: dict, chapters: list[dict], out_txt: Path) -> None:
         paras = [render_paragraph_txt(b) for b in re.split(r"\r?\n\s*\r?\n", ch["body"]) if b.strip()]
         lines.append("\n\n".join(paras))
         lines.extend(["", ""])
-    _atomic_write_text(out_txt, "\n".join(lines))
+    out_txt.write_text("\n".join(lines), encoding="utf-8")
 
 
 def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
@@ -467,7 +491,13 @@ def render_pdf(browser: str, html_path: Path, pdf_path: Path) -> tuple[bool, str
         str(html_path.resolve().as_uri()),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    return res.returncode == 0 and pdf_path.exists(), (res.stderr or "").strip()
+    if res.returncode == 0 and pdf_path.is_file():
+        with pdf_path.open("rb") as fh:
+            if fh.read(5) == b"%PDF-":
+                fh.seek(max(0, pdf_path.stat().st_size - 1024))
+                if b"%%EOF" in fh.read():
+                    return True, ""
+    return False, (res.stderr or "浏览器未生成完整 PDF").strip()
 
 
 def export_pdf_segmented(
@@ -487,28 +517,52 @@ def export_pdf_segmented(
                 return False, err, 0
             seg_pdfs[key] = seg_pdf
 
-        merged = fitz.open()
         stamped = 0
-        for key in ("front", "body", "back"):
-            seg_doc = fitz.open(str(seg_pdfs[key]))
-            if key == "body":
-                stamped = stamp_body_pages(fitz, seg_doc, cfg.get("title", ""), part_page_signatures(cfg))
-            merged.insert_pdf(seg_doc)
-            seg_doc.close()
-
-        staged_pdf = tmp_dir / "merged.pdf"
-        merged.save(str(staged_pdf), deflate=True)
-        merged.close()
-        fd, unique_tmp = tempfile.mkstemp(prefix=f".{out_pdf.stem}_", suffix=".pdf.tmp", dir=str(out_dir))
-        os.close(fd)
-        unique_tmp_path = Path(unique_tmp)
-        try:
-            shutil.copy2(staged_pdf, unique_tmp_path)
-            _replace_with_retry(unique_tmp_path, out_pdf)
-        except Exception:
-            unique_tmp_path.unlink(missing_ok=True)
-            raise
+        with fitz.open() as merged:
+            for key in ("front", "body", "back"):
+                with fitz.open(str(seg_pdfs[key])) as seg_doc:
+                    if key == "body":
+                        stamped = stamp_body_pages(fitz, seg_doc, cfg.get("title", ""), part_page_signatures(cfg))
+                    merged.insert_pdf(seg_doc)
+            merged.save(str(out_pdf), deflate=True)
         return True, "", stamped
+
+
+def _export_files(cfg: dict, chapters: list[dict], out_dir: Path, title: str, txt_only: bool) -> None:
+    """全部请求的文件先在独占目录生成，通过渲染后统一发布。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".export_stage_", dir=out_dir) as td:
+        stage = Path(td)
+        txt = stage / f"{title}_全书.txt"
+        export_txt(cfg, chapters, txt)
+        staged = [txt]
+        details = ""
+        if not txt_only:
+            html_file = stage / f"{title}_print.html"
+            html_file.write_text(build_html_for_pdf(cfg, chapters), encoding="utf-8")
+            staged.append(html_file)
+            pdf = stage / f"{title}_阅读打样A5版.pdf"
+            browser = find_browser()
+            if browser:
+                try:
+                    import pymupdf
+                except ImportError:
+                    ok, err = render_pdf(browser, html_file, pdf)
+                    details = "未安装 pymupdf，本版 PDF 未叠加页眉页码。"
+                else:
+                    ok, err, stamped = export_pdf_segmented(pymupdf, browser, cfg, chapters, stage, pdf)
+                    details = f"已为 {stamped} 页正文叠加页眉页码。"
+                if not ok:
+                    raise OSError(f"PDF 渲染失败：{err}")
+                staged.insert(0, pdf)
+            else:
+                details = "未检测到 Chromium / Edge。本次生成 TXT 和排版 HTML，可使用浏览器另存为 PDF。"
+                if (out_dir / pdf.name).exists():
+                    details += "目录中已有的 PDF 保留上次版本。"
+        _publish(staged, out_dir)
+    for file in staged:
+        print(f"已生成：{out_dir / file.name}")
+    print(f"共 {len(chapters)} 场，{sum(ch['words'] for ch in chapters):,} 字。{details}")
 
 
 def main() -> int:
@@ -525,7 +579,11 @@ def main() -> int:
         print(f"错误：{exc}", file=sys.stderr)
         return 3
 
-    chapters, skipped, missing_done = collect_chapters(cfg, include_drafts=args.include_drafts)
+    try:
+        chapters, skipped, missing_done = collect_chapters(cfg, include_drafts=args.include_drafts)
+    except (ValueError, OSError) as exc:
+        print(f"导出中止：{exc}", file=sys.stderr)
+        return 1
     if missing_done:
         if not args.include_drafts:
             print(
@@ -542,43 +600,12 @@ def main() -> int:
         return 0
 
     out_dir = _common.ROOT / args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
     safe_title = re.sub(r'[\\/:*?"<>|【】]', "", cfg.get("title", "Novel")).strip() or "Novel"
-
-    out_txt = out_dir / f"{safe_title}_全书.txt"
-    export_txt(cfg, chapters, out_txt)
-    print(f"已生成纯文本全书：{out_txt}（共 {len(chapters)} 场，{sum(c['words'] for c in chapters):,} 字）")
-
-    if args.txt_only:
-        return 0
-
-    out_html = out_dir / f"{safe_title}_print.html"
-    _atomic_write_text(out_html, build_html_for_pdf(cfg, chapters))
-
-    browser = find_browser()
-    if not browser:
-        print(f"提示：未检测到 Chromium / Edge，已导出排版 HTML 源件：{out_html}；可在浏览器打开后另存为 PDF。")
-        return 0
-
-    out_pdf = out_dir / f"{safe_title}_阅读打样A5版.pdf"
     try:
-        import pymupdf as fitz  # type: ignore
-    except ImportError:
-        fitz = None
-
-    if fitz is None:
-        ok, err = render_pdf(browser, out_html, out_pdf)
-        if not ok:
-            print(f"PDF 渲染未成功：{err}", file=sys.stderr)
-            return 1
-        print(f"已生成 A5 阅读/打样级 PDF：{out_pdf}（未安装 pymupdf，跳过页眉页码叠加）")
-        return 0
-
-    ok, err, stamped = export_pdf_segmented(fitz, browser, cfg, chapters, out_dir, out_pdf)
-    if not ok:
-        print(f"PDF 渲染未成功：{err}", file=sys.stderr)
+        _export_files(cfg, chapters, out_dir, safe_title, args.txt_only)
+    except (OSError, RuntimeError) as exc:
+        print(f"导出失败：{exc}", file=sys.stderr)
         return 1
-    print(f"已生成 A5 阅读/打样级 PDF：{out_pdf}（正文 {stamped} 页已叠加天头书名与页码；封面、前页、分部页与封底不盖章）")
     return 0
 
 

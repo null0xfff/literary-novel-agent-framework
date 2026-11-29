@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.helpers import FRAMEWORK_ROOT, run_tool, seed_mini_project
+from tests.helpers import run_tool, seed_mini_project
 import _common  # noqa: E402
 import audit_corpus  # noqa: E402
 import export_book  # noqa: E402
@@ -40,20 +40,18 @@ class TestIsolationLineLevel(unittest.TestCase):
         for gone in ("HIDE-ITEM", "HIDE-CONT", "HIDE-PARA"):
             self.assertNotIn(gone, out)
 
-    def test_shipped_core_lens_template_hides_truths(self):
+    def test_core_lens_section_hides_truths_and_keeps_current_row(self):
         with tempfile.TemporaryDirectory() as td:
             proj = seed_mini_project(Path(td))
-            tpl = (FRAMEWORK_ROOT / "00_bible/core_lens.md").read_text(encoding="utf-8")
-            filled = tpl.replace(
-                "【待定：例如前 10 场不得显露真相 A，只写表象 B】", "LENS-EARLY-TRUTH"
-            ).replace("【待定：透镜何时开始裂开、失效或反噬主角】", "LENS-LATE-TWIST")
-            self.assertIn("LENS-EARLY-TRUTH", filled)
-            self.assertIn("LENS-LATE-TWIST", filled)
-            filled = filled.replace(
-                "| S01 | 【待定】 | 【待定】 | 【待定】 |",
-                "| S01 | a | LENS-ROW-S01 | x |\n| S02 | b | LENS-ROW-S02 | y |",
+            (proj / "00_bible/core_lens.md").write_text(
+                "# 核心叙事透镜\n\n## 一、本书的核心透镜定义\n\n- **透镜名称**：LENS-PUBLIC\n\n"
+                "## 二、克制边界与后期走向（写前隔离）\n\n"
+                "- **前期必须克制的真相**：LENS-EARLY-TRUTH\n"
+                "- **中后期的转折/失效方式**：LENS-LATE-TWIST\n\n---\n\n"
+                "## 三、分场透镜矩阵\n\n| 场次 | 主观焦点 | 客观事实 | 透镜落点 |\n"
+                "|---|---|---|---|\n| S01 | a | LENS-ROW-S01 | x |\n| S02 | b | LENS-ROW-S02 | y |\n",
+                encoding="utf-8",
             )
-            (proj / "00_bible/core_lens.md").write_text(filled, encoding="utf-8")
             for mode in ("write", "review"):
                 res = run_tool(proj, "build_packet.py", ["S02", "--mode", mode])
                 self.assertEqual(res.returncode, 0, res.stderr)

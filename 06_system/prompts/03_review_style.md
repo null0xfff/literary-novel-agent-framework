@@ -1,6 +1,6 @@
 # 审稿槽位 2：文风节奏、抗疲劳与高光保护审查（Style Reviewer）
 
-请在遵循 `_review_common.md` 的前提下，聚焦**文风声线、句长节奏、标签复读、场尾多样性与高光保护**，输出 `{ROOT}/05_reviews/{SCENE}_r{ROUND}_style.md`（本职责关键词 `style`；AI 套语与比喻质地交由槽位 3 专责，此处勿越权重复下达 `MUST_FIX`）：
+请在遵循 `_review_common.md` 的前提下，聚焦**文风声线、句长节奏、标签复读、场尾多样性与高光保护**，输出 `{REVIEW_REPORT}`（本职责关键词 `style`；AI 套语与比喻质地交由槽位 3 专责，此处勿越权重复下达 `MUST_FIX`）：
 
 1. **声线与心理边界核对**：
    - 对照 `style_rules.md` 与 `voices/voice_{LINE}.md`：句子呼吸、对话潜台词、视角选词是否贴合该叙事者身份？

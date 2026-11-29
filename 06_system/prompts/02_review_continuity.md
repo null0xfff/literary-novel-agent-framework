@@ -1,6 +1,6 @@
 # 审稿槽位 1：连续性与道具账本审查（Continuity Reviewer）
 
-请在遵循 `_review_common.md` 的前提下，仅聚焦以下核查项输出 `{ROOT}/05_reviews/{SCENE}_r{ROUND}_continuity.md`（本职责关键词 `continuity`）：
+请在遵循 `_review_common.md` 的前提下，仅聚焦以下核查项输出 `{REVIEW_REPORT}`（本职责关键词 `continuity`）：
 
 1. **时空物理连贯性**：
    - 本场起笔时间、光线、天气与 `world_timeline.md`、前场结尾及本场场景卡是否冲突？

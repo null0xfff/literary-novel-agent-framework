@@ -1,6 +1,6 @@
 # 审稿槽位 4：核心叙事透镜与信息隔离审查（Core Lens Reviewer）
 
-请在遵循 `_review_common.md` 的前提下，依据审稿包中的 `core_lens.md`（仅含本场行）与角色档案严格审理本场，输出 `{ROOT}/05_reviews/{SCENE}_r{ROUND}_lens.md`（本职责关键词 `lens`）：
+请在遵循 `_review_common.md` 的前提下，依据审稿包中的 `core_lens.md`（仅含本场行）与角色档案严格审理本场，输出 `{REVIEW_REPORT}`（本职责关键词 `lens`）：
 
 1. **透镜运作真实性核查**：
    - 本场在 `core_lens.md` 矩阵中设定的**“主观焦点/视角偏差”与“客观事实/潜在反讽”之间的张力**，是否真正落在了具体物象、动作反应或错位对话上？还是干脆丢失了这层张力，变成一场普通日常？
