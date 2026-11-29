@@ -5,18 +5,18 @@
 1. `--impact KW [KW...]`
    扫描全项目 4 大层级受波及文件清单（自动排除 .rN / .pre_human / .ai 衍生快照）；
 2. `--diff BEFORE AFTER [--out PATH]`
-   双层子句对齐 + 句内逐字差异统计（autojunk=False），精确捕捉人类作者的整句删增与句内微调；
+   双层子句对齐 + 句内逐字差异统计（autojunk=False），同时单列纯句读/语气标点调整（如句号改问号），
+   分句口径与 `audit_corpus.py` 完全一致；
 3. `--diff-human TARGET [--out PATH]`
    自动比对 `03_drafts/{TARGET}.pre_human.md` 与 `03_drafts/{TARGET}.md`
    （或校准稿 `00_bible/calibration/{TARGET}.ai.md` 与 `{TARGET}.md`），默认将报告写入 `05_reviews/{TARGET}_human_diff.md`。
 
 退出码:
   0 - 成功
-  3 - 找不到指定对比文件
+  3 - 参数错误、配置损坏或找不到指定对比文件
 """
 from __future__ import annotations
 
-import argparse
 import difflib
 import re
 import sys
@@ -29,11 +29,13 @@ if str(TOOLS_DIR) not in sys.path:
 
 import _common  # noqa: E402
 
-CLAUSE_SPLIT = re.compile(r"[，。；！？、…：\r\n“”「」]+")
+_CLAUSE_TOKEN_RE = re.compile(
+    r"([“「『‘]*)\s*([^，。；！？!?、…：\r\n“”「」『』‘’]+)\s*([”」』’]*[，。；！？!?、…：]*[”」』’]*)"
+)
 
 
 def strip_fm_and_comments(raw: str) -> str:
-    return _common.strip_frontmatter(_common.strip_comments(raw)).strip()
+    return _common.strip_prose_body(raw)
 
 
 def run_impact(keywords: list[str]) -> int:
@@ -55,7 +57,7 @@ def run_impact(keywords: list[str]) -> int:
                 continue
             if _common.is_derivative(p) or p.name == "_TEMPLATE.md":
                 continue
-            txt = p.read_text(encoding="utf-8")
+            txt = p.read_text(encoding="utf-8-sig")
             counts = {kw: len(re.findall(re.escape(kw), txt)) for kw in keywords}
             counts = {k: v for k, v in counts.items() if v > 0}
             if counts:
@@ -81,24 +83,46 @@ def run_impact(keywords: list[str]) -> int:
     return 0
 
 
-def split_sentences(txt: str) -> list[str]:
-    return [s.strip() for s in re.split(r"[。！？…\r\n]+", txt) if len(s.strip()) > 1]
+def _tokenize_clauses_with_punct(text: str) -> list[tuple[str, str, str, str]]:
+    """返回 [(lexical_text, lead_punct, trail_punct, full_with_punct), ...]。"""
+    tokens: list[tuple[str, str, str, str]] = []
+    for line in text.splitlines():
+        if _common.SCENE_BREAK_LINE_RE.match(line):
+            continue
+        for m in _CLAUSE_TOKEN_RE.finditer(line):
+            lead, body, trail = m.group(1), m.group(2).strip(), m.group(3)
+            if not body:
+                continue
+            tokens.append((body, lead, trail, f"{lead}{body}{trail}"))
+    return tokens
 
 
 def clause_diff(
     before: str, after: str, pair_threshold: float = 0.5, min_span: int = 2
 ) -> dict:
-    """两层对齐：先按子句切分对齐，相似度 >= pair_threshold 的成对子句再做逐字比对（autojunk=False）。"""
-    cb = [c.strip() for c in CLAUSE_SPLIT.split(before) if c.strip()]
-    ca = [c.strip() for c in CLAUSE_SPLIT.split(after) if c.strip()]
+    """
+    两层对齐 + 纯句读变更追踪：
+    - 子句层对齐文字内容，保持文字删改计数精准不虚高；
+    - 相同文字子句若前后标点/句读有变（如 `他回来了。` -> `他回来了？`），单列至 `punctuation_edits`；
+    - 相似度 >= pair_threshold 的改写子句再做逐字比对（autojunk=False）。
+    """
+    tb = _tokenize_clauses_with_punct(before)
+    ta = _tokenize_clauses_with_punct(after)
+    cb = [x[0] for x in tb]
+    ca = [x[0] for x in ta]
+
     del_clauses: list[str] = []
     add_clauses: list[str] = []
     del_spans: Counter[str] = Counter()
     add_spans: Counter[str] = Counter()
     paired_edits: list[tuple[str, str]] = []
+    punctuation_edits: list[tuple[str, str]] = []
 
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, cb, ca, autojunk=False).get_opcodes():
         if tag == "equal":
+            for b_tok, a_tok in zip(tb[i1:i2], ta[j1:j2]):
+                if (b_tok[1], b_tok[2]) != (a_tok[1], a_tok[2]):
+                    punctuation_edits.append((b_tok[3], a_tok[3]))
             continue
         b_chunk, a_chunk = cb[i1:i2], ca[j1:j2]
         used: set[int] = set()
@@ -128,19 +152,22 @@ def clause_diff(
         "deleted_spans": del_spans,
         "added_spans": add_spans,
         "paired_edits": paired_edits,
+        "punctuation_edits": punctuation_edits,
     }
 
 
 def format_diff_report(p_before: Path, p_after: Path) -> str:
-    t_before = strip_fm_and_comments(p_before.read_text(encoding="utf-8"))
-    t_after = strip_fm_and_comments(p_after.read_text(encoding="utf-8"))
+    raw_before = p_before.read_text(encoding="utf-8-sig")
+    raw_after = p_after.read_text(encoding="utf-8-sig")
+    t_before = strip_fm_and_comments(raw_before)
+    t_after = strip_fm_and_comments(raw_after)
 
-    w_b = len(re.sub(r"\s+", "", t_before))
-    w_a = len(re.sub(r"\s+", "", t_after))
-    sb = split_sentences(t_before)
-    sa = split_sentences(t_after)
-    avg_b = sum(len(x) for x in sb) / len(sb) if sb else 0.0
-    avg_a = sum(len(x) for x in sa) / len(sa) if sa else 0.0
+    w_b = _common.count_prose_chars(raw_before)
+    w_a = _common.count_prose_chars(raw_after)
+    sb = _common.split_prose_sentences(raw_before)
+    sa = _common.split_prose_sentences(raw_after)
+    avg_b = sum(_common.prose_char_len(x) for x in sb) / len(sb) if sb else 0.0
+    avg_a = sum(_common.prose_char_len(x) for x in sa) / len(sa) if sa else 0.0
 
     rules = _common.load_rules()
     cliches = [c for c in rules.get("ai_cliches", []) if c]
@@ -154,12 +181,13 @@ def format_diff_report(p_before: Path, p_after: Path) -> str:
     del_spans: Counter[str] = diff_data["deleted_spans"]
     add_spans: Counter[str] = diff_data["added_spans"]
     paired_edits: list[tuple[str, str]] = diff_data["paired_edits"]
+    punct_edits: list[tuple[str, str]] = diff_data["punctuation_edits"]
 
     lines: list[str] = [
         f"## 改稿对比画像：{p_before.name} -> {p_after.name}",
         f"- **篇幅变化**：{w_b} 字 -> {w_a} 字（净增减 {w_a - w_b:+d} 字）",
-        f"- **平均句长**：{avg_b:.1f} 字 -> {avg_a:.1f} 字（变化 {avg_a - avg_b:+.1f} 字）",
-        f"- **子句层变化**：删除子句 {len(del_clauses)} 条，新增子句 {len(add_clauses)} 条，句内改写 {len(paired_edits)} 处",
+        f"- **句数与平均句长**：{len(sb)} 句 ({avg_b:.1f} 字) -> {len(sa)} 句 ({avg_a:.1f} 字，变化 {avg_a - avg_b:+.1f} 字)",
+        f"- **子句层变化**：删除子句 {len(del_clauses)} 条，新增子句 {len(add_clauses)} 条，句内改写 {len(paired_edits)} 处，纯句读调整 {len(punct_edits)} 处",
         "",
         "### 一、删除的子句",
     ]
@@ -194,6 +222,11 @@ def format_diff_report(p_before: Path, p_after: Path) -> str:
         lines.append("\n### 五、典型句内改写对照（前 8 处）")
         for b_c, a_c in paired_edits[:8]:
             lines.append(f"- **改前**：{b_c}\n  **改后**：{a_c}")
+
+    if punct_edits:
+        lines.append("\n### 六、纯句读与语气标点调整")
+        for b_p, a_p in punct_edits[:15]:
+            lines.append(f"- **改前**：{b_p}\n  **改后**：{a_p}")
 
     return "\n".join(lines) + "\n"
 
@@ -248,7 +281,7 @@ def run_diff_human(target: str, out_path: str | None) -> int:
 
 def main() -> int:
     _common.setup_stdout()
-    ap = argparse.ArgumentParser(description="Canon impact scanner and human editing profile extractor.")
+    ap = _common.FrameworkArgumentParser(description="Canon impact scanner and human editing profile extractor.")
     ap.add_argument("--impact", nargs="+", metavar="KEYWORD", help="Scan project impact for keywords")
     ap.add_argument("--diff", nargs=2, metavar=("BEFORE", "AFTER"), help="Compare two drafts directly")
     ap.add_argument(
@@ -259,14 +292,18 @@ def main() -> int:
     ap.add_argument("--out", help="Optional output file for diff report")
     args = ap.parse_args()
 
-    if args.impact:
-        return run_impact(args.impact)
-    if args.diff_human:
-        return run_diff_human(args.diff_human, args.out)
-    if args.diff:
-        return run_diff(args.diff[0], args.diff[1], args.out)
-    ap.print_help()
-    return 0
+    try:
+        if args.impact:
+            return run_impact(args.impact)
+        if args.diff_human:
+            return run_diff_human(args.diff_human, args.out)
+        if args.diff:
+            return run_diff(args.diff[0], args.diff[1], args.out)
+        ap.print_help()
+        return 0
+    except _common.ConfigError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 3
 
 
 if __name__ == "__main__":

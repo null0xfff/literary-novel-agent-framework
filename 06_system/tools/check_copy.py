@@ -120,7 +120,7 @@ def find_copy_overlaps(target: Path, n: int = 10) -> list[tuple[str, list[str]]]
 
 def main() -> int:
     _common.setup_stdout()
-    ap = argparse.ArgumentParser(description="N-gram copy detector against calibration and prior drafts.")
+    ap = _common.FrameworkArgumentParser(description="N-gram copy detector against calibration and prior drafts.")
     ap.add_argument("draft", help="Target draft markdown file to verify")
     ap.add_argument("--n", type=int, default=10, help="Consecutive character N-gram size (default: 10)")
     args = ap.parse_args()

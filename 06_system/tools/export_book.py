@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """
 泛用整书装帧与导出工具（Book Exporter）。
-完全依据 `00_bible/project_config.json` 中的书名、英文副题、年份、分部定义与完整配色方案生成：
-1. 纯净排版 UTF-8 全书 TXT（自动将孤立 `***`/`---` 渲染为场景分隔符、去除 `*强调*` 符号）；
-2. 若环境装有 Chromium/Edge 与 PyMuPDF (`pymupdf`)，生成 A5 阅读 / 打样级 PDF
-   （含封面、扉页、版权与说明页、无页码目录页、分部页、正文页与封底；页眉页码自动跳过非正文页）。
-
-默认仅导出场景卡 `status: done` 的已定稿场次；如需预览未定稿草稿请显式加 `--include-drafts`。
+特性：
+1. 先从场景卡生成应收录清单再核对正文：正式导出遇到 `status: done` 缺稿或空稿时直接中止（退出码 1），
+   点名缺稿场号并保留上一版成书；`--include-drafts` 预览模式跳过无稿场次并导出已有稿件；
+2. 保留正文合法 `---` / `***` 分场符，仅剥离经校验的元数据块；
+3. PDF 分段渲染采用 `tempfile.TemporaryDirectory` 独占临时目录，绝不误删已有 `.export_tmp` 目录，
+   且支持多导出任务并发运行；所有成书文件采用原子替换写入。
 
 用法:
   python 06_system/tools/export_book.py [--out-dir dist] [--include-drafts] [--txt-only]
 """
 from __future__ import annotations
 
-import argparse
 import html
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -28,7 +29,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import _common  # noqa: E402
 
-SCENE_BREAK_RE = re.compile(r"^\s*(?:\*{3,}|\*\s+\*\s+\*|-{3,})\s*$")
+SCENE_BREAK_RE = _common.SCENE_BREAK_LINE_RE
 EMPHASIS_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
 
 
@@ -44,7 +45,7 @@ def num_to_cn(n: int) -> str:
 
 
 def strip_draft(raw: str) -> str:
-    return _common.strip_frontmatter(_common.strip_comments(raw)).strip()
+    return _common.strip_prose_body(raw)
 
 
 def find_browser() -> str | None:
@@ -95,58 +96,115 @@ def render_paragraph_html(block: str) -> str:
     return f"<p>{rendered}</p>"
 
 
-def collect_chapters(cfg: dict, include_drafts: bool = False) -> tuple[list[dict], list[str]]:
-    if not _common.DRAFTS.exists():
-        return [], []
-    card_status = {
-        sc: meta.get("status", "pending").strip().lower()
-        for sc, _, meta in _common.iter_scene_cards()
-    }
-    files = sorted(
-        [
-            p
-            for p in _common.DRAFTS.glob("S*.md")
-            if _common.SCENE_CODE_RE.match(p.stem) and not _common.is_derivative(p)
-        ],
-        key=lambda p: _common.scene_sort_key(p.stem),
-    )
+def _make_chapter_entry(code: str, body: str, raw_for_words: str, cfg: dict) -> dict:
     parts = cfg.get("parts", [])
     ep = cfg.get("epilogue", {})
     ep_code = ep.get("scene_code", "") if ep.get("enabled") else ""
+    num, suffix = _common.scene_sort_key(code)
+    matched_part = None
+    for pt in parts:
+        if pt.get("scene_start", 1) <= num <= pt.get("scene_end", 999):
+            matched_part = pt
+            break
+    if ep_code and code.upper() == ep_code.upper():
+        label = ep.get("title", "尾声")
+        part_key = "epilogue"
+    else:
+        label = f"第{num_to_cn(num)}场{suffix}" if suffix else f"第{num_to_cn(num)}场"
+        part_key = matched_part.get("key", "") if matched_part else ""
+    return {
+        "code": code,
+        "num": num,
+        "label": label,
+        "part_key": part_key,
+        "part_meta": matched_part,
+        "body": body,
+        "words": _common.count_prose_chars(raw_for_words),
+    }
+
+
+def collect_chapters(cfg: dict, include_drafts: bool = False) -> tuple[list[dict], list[str], list[str]]:
+    """
+    先从场景卡生成应收录清单，再核对每场正文（#02）。
+    返回 (chapters, skipped, missing_done)。
+    """
+    cards = _common.iter_scene_cards()
+    card_codes_upper = {sc.upper() for sc, _, _ in cards}
 
     chapters: list[dict] = []
     skipped: list[str] = []
-    for p in files:
-        code = p.stem
-        st = card_status.get(code, "pending")
-        if not include_drafts and st != "done":
-            skipped.append(f"{code}({st})")
-            continue
-        num, suffix = _common.scene_sort_key(code)
-        body = strip_draft(p.read_text(encoding="utf-8"))
-        matched_part = None
-        for pt in parts:
-            if pt.get("scene_start", 1) <= num <= pt.get("scene_end", 999):
-                matched_part = pt
-                break
-        if ep_code and code.upper() == ep_code.upper():
-            label = ep.get("title", "尾声")
-            part_key = "epilogue"
+    missing_done: list[str] = []
+
+    for code, _, meta in cards:
+        st = meta.get("status", "pending").strip().lower()
+        dpath = _common.DRAFTS / f"{code}.md"
+        has_valid_draft = False
+        raw = ""
+        body = ""
+        if dpath.exists() and not _common.is_derivative(dpath):
+            raw = dpath.read_text(encoding="utf-8-sig")
+            body = strip_draft(raw)
+            has_valid_draft = _common.count_prose_chars(raw) > 0
+
+        if st == "done":
+            if not has_valid_draft:
+                missing_done.append(code)
+                continue
+            chapters.append(_make_chapter_entry(code, body, raw, cfg))
         else:
-            label = f"第{num_to_cn(num)}场{suffix}" if suffix else f"第{num_to_cn(num)}场"
-            part_key = matched_part.get("key", "") if matched_part else ""
-        chapters.append(
-            {
-                "code": code,
-                "num": num,
-                "label": label,
-                "part_key": part_key,
-                "part_meta": matched_part,
-                "body": body,
-                "words": len(re.sub(r"\s+", "", body)),
-            }
+            if include_drafts:
+                if has_valid_draft:
+                    chapters.append(_make_chapter_entry(code, body, raw, cfg))
+                else:
+                    skipped.append(f"{code}({st},无稿)")
+            else:
+                if dpath.exists():
+                    skipped.append(f"{code}({st})")
+
+    # 预览模式下也兼容没有任何场卡但存在于 03_drafts/ 的孤立草稿
+    if include_drafts and _common.DRAFTS.exists():
+        orphan_files = sorted(
+            [
+                p
+                for p in _common.DRAFTS.glob("S*.md")
+                if _common.SCENE_CODE_RE.match(p.stem)
+                and not _common.is_derivative(p)
+                and p.stem.upper() not in card_codes_upper
+            ],
+            key=lambda p: _common.scene_sort_key(p.stem),
         )
-    return chapters, skipped
+        for p in orphan_files:
+            raw = p.read_text(encoding="utf-8-sig")
+            if _common.count_prose_chars(raw) > 0:
+                chapters.append(_make_chapter_entry(p.stem, strip_draft(raw), raw, cfg))
+        chapters.sort(key=lambda ch: _common.scene_sort_key(ch["code"]))
+
+    return chapters, skipped, missing_done
+
+
+def _replace_with_retry(src: Path, dst: Path, retries: int = 12, delay: float = 0.05) -> None:
+    """Windows 上两进程同时 replace 同一输出文件时可能短暂触发 WinError 5，短暂退避重试保证并发安全。"""
+    for attempt in range(retries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}_", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        _replace_with_retry(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def export_txt(cfg: dict, chapters: list[dict], out_txt: Path) -> None:
@@ -166,11 +224,10 @@ def export_txt(cfg: dict, chapters: list[dict], out_txt: Path) -> None:
         paras = [render_paragraph_txt(b) for b in re.split(r"\r?\n\s*\r?\n", ch["body"]) if b.strip()]
         lines.append("\n\n".join(paras))
         lines.extend(["", ""])
-    out_txt.write_text("\n".join(lines), encoding="utf-8")
+    _atomic_write_text(out_txt, "\n".join(lines))
 
 
 def build_html_for_pdf(cfg: dict, chapters: list[dict]) -> str:
-    """整书单文件 HTML（未检测到浏览器时供用户手动另存为 PDF）。"""
     sections, css = build_html_sections(cfg, chapters)
     return html_document(sections["front"] + sections["body"] + sections["back"], css)
 
@@ -195,7 +252,6 @@ def _norm_page_text(txt: str) -> str:
 
 
 def part_page_signatures(cfg: dict) -> set[str]:
-    """分部页的全部可见文字（去空白），用于在正文段里识别并跳过分部页。"""
     sigs: set[str] = set()
     for pt in cfg.get("parts", []):
         if pt.get("has_part_page"):
@@ -204,7 +260,6 @@ def part_page_signatures(cfg: dict) -> set[str]:
 
 
 def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list[str]], str]:
-    """返回 ({"front": 封面/扉页/版权/目录, "body": 分部页与正文, "back": 封底}, css)。"""
     pal = cfg.get("cover_palette", {})
     sky_top = pal.get("sky_top", "#85A7BC")
     sky_mid = pal.get("sky_mid", "#B0C9D9")
@@ -219,7 +274,6 @@ def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list
     year = html.escape(str(cfg.get("year", "2026")))
     total_chars = sum(c["words"] for c in chapters)
 
-    # 目录条目（无页码版）
     toc_items: list[str] = []
     toc_seen_parts: set[str] = set()
     for ch in chapters:
@@ -232,7 +286,6 @@ def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list
         toc_items.append(f'<li class="toc-ch">{html.escape(ch["label"])}</li>')
 
     front: list[str] = [
-        # 1. 封面
         f"""
         <section class="page cover">
           <div class="cover-inner">
@@ -243,14 +296,12 @@ def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list
           </div>
         </section>
         """,
-        # 2. 扉页
         f"""
         <section class="page half-title">
           <div class="ht-title">{title}</div>
           <div class="ht-sub">{sub}</div>
         </section>
         """,
-        # 3. 版权与说明页
         f"""
         <section class="page colophon">
           <div class="colophon-box">
@@ -261,7 +312,6 @@ def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list
           </div>
         </section>
         """,
-        # 4. 目录页（无页码）
         f"""
         <section class="page toc-page">
           <h2>目　录</h2>
@@ -302,7 +352,6 @@ def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list
             """
         )
 
-    # 封底页（使用 dark_top / dark_bottom / accent_glow）
     back: list[str] = [
         f"""
         <section class="page back-cover">
@@ -314,7 +363,6 @@ def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list
         """
     ]
 
-    # 封面与封底用 border-box 并把高度压在 A5 可印区（210mm - 上下页边距 44mm = 166mm）以内，避免溢出成空白页
     css = f"""
   @page {{ size: 148mm 210mm; margin: 22mm 18mm 22mm 18mm; }}
   body {{
@@ -385,7 +433,6 @@ def build_html_sections(cfg: dict, chapters: list[dict]) -> tuple[dict[str, list
 
 
 def stamp_body_pages(fitz, body_doc, title: str, part_sigs: set[str]) -> int:
-    """只对正文段 PDF 盖天头书名与页码：跳过分部页和没有任何文字的空白页。返回盖章页数。"""
     font_path = find_cjk_header_font()
     has_non_ascii = any(ord(ch) > 127 for ch in title)
     if not font_path and has_non_ascii:
@@ -419,7 +466,6 @@ def render_pdf(browser: str, html_path: Path, pdf_path: Path) -> tuple[bool, str
         f"--print-to-pdf={pdf_path}",
         str(html_path.resolve().as_uri()),
     ]
-    # 浏览器输出编码与系统区域设置无关，统一按 UTF-8 宽松解码，避免中文 Windows 上 GBK 解码报错
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return res.returncode == 0 and pdf_path.exists(), (res.stderr or "").strip()
 
@@ -427,12 +473,11 @@ def render_pdf(browser: str, html_path: Path, pdf_path: Path) -> tuple[bool, str
 def export_pdf_segmented(
     fitz, browser: str, cfg: dict, chapters: list[dict], out_dir: Path, out_pdf: Path
 ) -> tuple[bool, str, int]:
-    """分三段渲染（前页 / 正文 / 封底），只给正文段盖章后合并，避免靠页序猜测哪些页是前页。"""
+    """为每次导出创建独占临时目录（#03），互不干扰且绝不删除已有 `.export_tmp` 目录。"""
     sections, css = build_html_sections(cfg, chapters)
-    tmp_dir = out_dir / ".export_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    seg_pdfs: dict[str, Path] = {}
-    try:
+    with tempfile.TemporaryDirectory(prefix=".export_tmp_", dir=str(out_dir)) as td:
+        tmp_dir = Path(td)
+        seg_pdfs: dict[str, Path] = {}
         for key in ("front", "body", "back"):
             seg_html = tmp_dir / f"{key}.html"
             seg_html.write_text(html_document(sections[key], css), encoding="utf-8")
@@ -450,23 +495,46 @@ def export_pdf_segmented(
                 stamped = stamp_body_pages(fitz, seg_doc, cfg.get("title", ""), part_page_signatures(cfg))
             merged.insert_pdf(seg_doc)
             seg_doc.close()
-        merged.save(str(out_pdf), deflate=True)
+
+        staged_pdf = tmp_dir / "merged.pdf"
+        merged.save(str(staged_pdf), deflate=True)
         merged.close()
+        fd, unique_tmp = tempfile.mkstemp(prefix=f".{out_pdf.stem}_", suffix=".pdf.tmp", dir=str(out_dir))
+        os.close(fd)
+        unique_tmp_path = Path(unique_tmp)
+        try:
+            shutil.copy2(staged_pdf, unique_tmp_path)
+            _replace_with_retry(unique_tmp_path, out_pdf)
+        except Exception:
+            unique_tmp_path.unlink(missing_ok=True)
+            raise
         return True, "", stamped
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main() -> int:
     _common.setup_stdout()
-    ap = argparse.ArgumentParser(description="Export formatted TXT and A5 reading/proof PDF from drafted scenes.")
+    ap = _common.FrameworkArgumentParser(description="Export formatted TXT and A5 reading/proof PDF from drafted scenes.")
     ap.add_argument("--out-dir", default="dist", help="Output directory relative to project root")
     ap.add_argument("--include-drafts", action="store_true", help="Include unfinished scenes (status != done) for preview")
     ap.add_argument("--txt-only", action="store_true", help="Skip HTML/PDF rendering")
     args = ap.parse_args()
 
-    cfg = _common.load_config()
-    chapters, skipped = collect_chapters(cfg, include_drafts=args.include_drafts)
+    try:
+        cfg = _common.load_config()
+    except _common.ConfigError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 3
+
+    chapters, skipped, missing_done = collect_chapters(cfg, include_drafts=args.include_drafts)
+    if missing_done:
+        if not args.include_drafts:
+            print(
+                f"错误：以下已标记 done 的场次缺失有效正文草稿，已中止导出并保留上一版成书：{', '.join(missing_done)}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"提示（预览模式）：跳过缺失正文的已定稿场次：{', '.join(missing_done)}")
+
     if skipped:
         print(f"已跳过未完成场次（如需预览请加 --include-drafts）：{', '.join(skipped)}")
     if not chapters:
@@ -485,7 +553,7 @@ def main() -> int:
         return 0
 
     out_html = out_dir / f"{safe_title}_print.html"
-    out_html.write_text(build_html_for_pdf(cfg, chapters), encoding="utf-8")
+    _atomic_write_text(out_html, build_html_for_pdf(cfg, chapters))
 
     browser = find_browser()
     if not browser:

@@ -26,6 +26,7 @@
 ```markdown
 # {SCENE} 审稿单（角色：{ROLE} | 轮次：r{ROUND}）
 
+- **草稿版本**：`{DRAFT_SHA}`
 - **结论**：`PASS` 或 `REVISE`（只要存在 1 条及以上 `MUST_FIX` 必须给 `REVISE`）
 - **摘要**：一两句话概括本场在当前维度下的核心表现与主要问题。
 
