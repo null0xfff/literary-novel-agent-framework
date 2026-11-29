@@ -9,10 +9,14 @@ characters_present: A01
 intensity: 1
 target_words: 2200
 spark_ids:
+voice_anchor: false
 status: pending
 ---
 
-<!-- 说明：intensity 取值 0（日常过渡）/ 1（常规推进）/ 2（明显冲突、隐秘羞辱、亲密或破戒）/ 3（极端暴力、崩塌或重大不可逆场面）。intensity >= 2 时必须触发主编亲自力度审校。 -->
+<!-- 说明：
+  1. intensity 取值：0（日常过渡）/ 1（常规推进）/ 2（明显冲突、隐秘羞辱、亲密、破戒，或重大非暴力情感峰值如告白、和解、诀别、顿悟）/ 3（极端暴力、崩塌或重大不可逆场面）。当 intensity >= 2 且 project_config.json 的 features.intensity_lead_gate 为 true 时，触发主编亲自力度审校。
+  2. voice_anchor：默认 false；当人类作者亲手批改过本场正文并希望将其确立为本线最新文风参照时，手动改为 true。
+-->
 
 ## 一、本场核心发生与结构任务
 - **起笔状态**：【承接上文何处，人物正在干什么】
@@ -39,4 +43,4 @@ status: pending
 ---
 
 ## 五、场尾余波方向（Anti-Template Ending）
-- 【给出本场停在怎样的感知断面、对白反讽或未竟停顿即可；**禁止硬性指定“把某物放回去”或“转身离开”等重复动作套路**】
+- 【给出本场停在怎样的情绪或事件断面即可；不预设单一固定结尾形态，避免与前几场同类】

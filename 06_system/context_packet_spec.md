@@ -1,34 +1,41 @@
 # 上下文包组装规范（Context Packet Spec）
 
-`06_system/tools/build_packet.py` 负责为每一场生成确定、精简、防剧透且抗注意力衰退的上下文包（输出至 `07_packets/{SCENE}_{MODE}.md`）。
+`06_system/tools/build_packet.py` 负责为每一场生成确定、精简、防剧透且结构洁净的上下文包（输出至 `07_packets/{SCENE}_{MODE}.md`）。
 
 ---
 
-## 一、三明治注入架构（对抗 Lost-in-the-Middle）
+## 一、统一隔离标记（`写前隔离`）
 
-长篇上下文中，大模型最容易遗忘位于中部的约束，因此写作包严格采取**头尾双锚三明治结构**：
-
-1. **【顶部硬规则】**：从 `00_bible/style_rules.md` 提炼的心理模式、绝对禁用项与人类作者真实偏好的摘要（`author_editing_profile.md`）。
-2. **【当前语料镜面预警（--mirror）】**：动态统计当前全书已有草稿的高频标签次数、最近场次平均句长漂移、连续比喻干旱或连续同类结尾次数，以冷峻数字直接贴在写手眼前防失控。
-3. **【核心故事契约】**：`premise.md` 精简锚点 + `world.md` + `geography.md`（审稿模式可选跳过冗长世界观）。
-4. **【本线声线与词汇边界】**：`voices/voice_{LINE}.md` 与 `glossary.md`。
-5. **【精准裁剪的透镜矩阵】**：只注入 `core_lens.md` 中本场前后相邻的行，绝不暴露全书后续反转矩阵。
-6. **【渐进式人物曝光卡】**：
-   - 仅加载本场 `characters_present` 列表中出现的人物；
-   - 按人物卡“阶段秘密与真相隔离表”过滤，**只暴露 `解锁场次 <= 当前场次` 的条目**；
-   - 若人物在 `_ROSTER.md` 中的 `已出场次数 >= 2`，注入显式警报，禁止写手再重复描写初次外貌与固定随身品牌标签。
-7. **【热/冷状态账本与最近摘要】**：`ledger.md`、近期 `04_summaries/`（最多近 6 场），以及 `threads.md` 当前未闭环线索。
-8. **【本场场景卡与挂靠灵感】**：`01_outline/scenes/{SCENE}.md` 正文 + `sparks_inbox.md` 中匹配 `spark_ids` 的条目。
-9. **【质感双锚点】**：`00_bible/calibration/{LINE}_01.md`（定调基准） + 同叙事线上一次刚定稿场次的**末尾 5 个自然段**（直接对齐呼吸与紧邻动作衔接）。
-10. **【底部规则复申】**：再次简要重申心理边界、防模板收尾及本场字数控制目标。
+全项目共用一个显式隔离标记 **`写前隔离`**：
+1. **整节隔离（章节标题含 `写前隔离`）**：如 `00_bible/premise.md` 中的 `## 五、终局与读者同谋（写前隔离）`，该标题及其所有子章节在注入写作包与审稿包前会被自动删除；
+2. **表列隔离（Markdown 表格表头含 `写前隔离`）**：如 `01_outline/threads.md` 中的 `回收方式（写前隔离）` 列，表内数据行该单元格一律自动替换为 `（已隔离）`；
+3. **未来场次行隔离**：`core_lens.md`、`world_timeline.md`、`threads.md` 与 `characters/*.md` 的揭示表全部通过 `filter_scene_tables` 过滤，**绝不包含任何未来场次行（`forward=0`）**；
+4. **来源封装与标题降级**：所有注入的文件均用 `<source path="...">…</source>` 包裹，内部 Markdown 标题整体降两级（避开代码块），彻底消除多个文件 `## 一、` 并列造成的层级混乱。
 
 ---
 
-## 二、审稿包（`--mode review`）差异
+## 二、写作包与审稿包组成对照表
 
-审稿包不附带与本场无关的后续伏笔猜测，而是打包：
-- 本场场景卡与精准切片的 `core_lens.md` 行；
-- 相关人物卡（按当前场次做真相隔离）；
-- `style_rules.md`、`voices/voice_{LINE}.md`、`glossary.md`、`author_editing_profile.md`；
-- 全书镜面指标报告（`--mirror`）；
-- 待审正稿 `03_drafts/{SCENE}.md`。
+注意：修订者（`06_reviser.md`）读的也是审稿包，因此审稿包严格遵守同等防剧透隔离规则，同时补齐连续性审稿必需的地理、时间线、摘要与前场衔接资料。
+
+| 来源文件 | 写作包 (`--mode write`) | 审稿包 (`--mode review`) | 过滤与处理规则 |
+|---|---|---|---|
+| `00_bible/style_rules.md` | ✓ | ✓ | 剔除带 `写前隔离` 的章节 |
+| `00_bible/author_editing_profile.md` | 有实质正文时注入 | 同左 | 跳过空模板、注释与 `---` 分隔线 |
+| `audit_corpus` 镜面报告 | ✓ | ✓ | 滑动窗口疲劳 + 句长漂移 + 近场结尾分布 |
+| `00_bible/premise.md` | ✓ | ✓ | 剔除 `写前隔离` 终局与读者同谋章节 |
+| `00_bible/world.md` | ✓（可用 `--no-world` 省略） | — | 剔除 `写前隔离` 章节 |
+| `00_bible/geography.md` | ✓（可用 `--no-world` 省略） | ✓ | 供连续性审稿核对空间与隔音盲区 |
+| `00_bible/glossary.md` | ✓ | ✓ | 专名与时间格式统一基准 |
+| `01_outline/world_timeline.md` | ✓ | ✓ | 仅保留 `<= 当前场次` 行（含 `幕后@Sxx`）；无场次编号行丢弃 |
+| `00_bible/voices/voice_{LINE}.md` | ✓ | ✓ | 本线声线指纹 |
+| `00_bible/core_lens.md` | ✓（前一场 + 本场） | ✓（仅本场） | `forward=0`，严禁泄露任何未来场次行 |
+| `00_bible/characters/*.md` | ✓ | ✓ | 揭示表仅保留 `<= 当前场次`；派生出场 `>= 2` 次附防复读警告 |
+| `02_state/ledger.md` | ✓ | ✓ | 热/冷分层账本与动态道具状态 |
+| `02_state/motifs_used.md` | ✓ | — | 防止比喻自我抄袭 |
+| `01_outline/threads.md` | ✓ | ✓ | 仅保留 `埋设场次 <= 当前场次` 或本场点名 `TH-XX` 行；抹去 `写前隔离` 列 |
+| `04_summaries/` | 最近 6 场 | 最近 2 场 | 跨线衔接与连续性校验 |
+| 同线前一场结尾 | 末尾 2 段（仅事实衔接） | 末尾 2 段 | 明确标注“只用于对齐事实和动作，不作为文风参照” |
+| 场景卡与 `sparks_inbox.md` | 场景卡 + 挂载灵感 | 场景卡 | 自动按 `spark_ids` 提取对应行 |
+| 校准样本与人工锚点 | 本线校准稿 + 最新 `voice_anchor: true` 场次 | — | 排除 `.ai.md`；不静默跨线借用（除非配置 `calibration_fallback`） |
+| 待审正文 `03_drafts/{SCENE}.md` | — | ✓ | — |

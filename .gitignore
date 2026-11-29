@@ -7,6 +7,7 @@ venv/
 
 # Generated context packets & transient build artifacts
 07_packets/*.md
+07_packets/_sandbox/
 !07_packets/.gitkeep
 
 # Compiled book deliverables (keep project config & markdown drafts tracked)

@@ -1,6 +1,15 @@
 {
   "tracked_phrases": [],
   "tracked_patterns_regex": [],
+  "ai_cliches": [
+    "空气仿佛凝固",
+    "不知过了多久",
+    "不易察觉",
+    "眼底闪过一丝",
+    "嘴角勾起一抹",
+    "莫名的情绪",
+    "心中涌起一股"
+  ],
   "hard_forbidden_patterns": [
     {
       "id": "template_placeholder",
@@ -14,31 +23,41 @@
     }
   ],
   "line_forbidden_patterns": {},
-  "simile_regex": "(?:像(?!(?:是?要|平时|往常|以前|原来|这样|那样|刚才|今天|昨晚|谁|什么|自己|别人))|仿佛|似[的地]|宛如|如同)",
+  "simile_regex": "(?:(?<![好图录画影肖偶想头佛塑雕不])像(?!(?:是?要|平时|往常|以前|原来|这样|那样|刚才|今天|昨晚|谁|什么|自己|别人|样))|仿佛|似[的地]|宛如|如同)",
+  "closing_scope_sentences": 1,
+  "dialogue_closing_label": "对白收尾",
   "closing_buckets": [
     {
-      "label": "放回/收拢动作",
-      "pattern": "(?:放回|塞回|扣回|推回|收回|收拢|合上|揣回)"
+      "label": "放回/收拢",
+      "pattern": "放回|塞回|扣回|推回|收回|收拢|合上|揣回|扣在|搁回|搁在"
     },
     {
-      "label": "走开/离去动作",
-      "pattern": "(?:走去|走过去|走回|走下来|下去|转身|离开|走开)"
+      "label": "走开/离去",
+      "pattern": "转身|离开|走开|走了出去|走出去|走回|出了门|下了楼"
     },
     {
-      "label": "睡眠/闭眼/躺下",
-      "pattern": "(?:睡着了?|睡了|躺下|闭上眼|合眼)"
+      "label": "睡眠/闭眼",
+      "pattern": "睡着|睡了|躺下|闭上眼|合眼"
     },
     {
-      "label": "停留/静止/继续",
-      "pattern": "(?:站着没动|没动|坐下来|停在那里|继续|一动也没)"
+      "label": "静止/继续手上的事",
+      "pattern": "一动不动|一动也没动|站着没动|坐着没动|停在那里|继续(?:手上|干|做|擦|洗|切|写)",
+      "exclude": "继续下"
     }
   ],
   "opening_stereotype_patterns": {},
   "rhythm_gate": {
+    "short_sent_max_chars": 12,
+    "long_sent_min_chars": 45,
     "sent_len_drift_max": 8.0,
+    "mirror_sent_len_warn": 4.0,
     "min_short_sent_pct_long_line": 8.0,
     "consecutive_closing_repeat_window": 2,
     "consecutive_simile_drought_max": 4,
-    "consecutive_opening_stereotype_max": 3
+    "mirror_drought_warn": 3,
+    "consecutive_opening_stereotype_max": 3,
+    "fatigue_window": 6,
+    "default_window_total": 4,
+    "default_window_scene_ratio": 0.5
   }
 }

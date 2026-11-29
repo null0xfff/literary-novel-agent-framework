@@ -1,201 +1,102 @@
 #!/usr/bin/env python3
 """
 上下文隔离写作包 / 审稿包组装器（Context Packet Builder）。
-功能特性：
-1. 三明治结构注入（头尾规则强化），对抗大模型长文注意力衰退；
-2. 渐进式人物曝光：过滤“揭示隔离表”中晚于当前场次的秘密；人物出场 >=2 次自动发防复读标签警告；
-3. 按需挂载灵感碎片（根据场景卡 frontmatter 中的 spark_ids 提取 sparks_inbox.md 条目）；
-4. 质感双锚点：注入校准稿 + 同叙事线前一场末尾 5 个自然段；
-5. 自动调用 audit_corpus 计算当前实时镜面指标警告。
+特性：
+1. 统一防剧透隔离（`写前隔离` 章节整节剔除 + 场次表未来行过滤与隔离列抹除）；
+2. 审稿包补全连续性审稿必需资料（地理、过滤后时间线、近 2 场摘要、同线前场末尾 2 段）；
+3. 派生人物出场次数防标签复读（由 status=done 场景卡幂等计算）；
+4. 质感锚点仅采用本线校准稿与人工批改标记场次（`voice_anchor: true`），前场末尾 2 段仅作事实衔接；
+5. 所有注入来源文件均用 `<source path="...">` 包裹并内部标题降两级，避免与包体大节冲突。
 
 用法:
-  python 06_system/tools/build_packet.py S01 --mode write --v2
+  python 06_system/tools/build_packet.py S01 --mode write
   python 06_system/tools/build_packet.py S01 --mode review
 """
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[2]
-BIBLE = ROOT / "00_bible"
-OUTLINE = ROOT / "01_outline"
-STATE = ROOT / "02_state"
-DRAFTS = ROOT / "03_drafts"
-SUMMARIES = ROOT / "04_summaries"
-PACKETS = ROOT / "07_packets"
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-SCENE_CODE_RE = re.compile(r"^S(\d+)([a-zA-Z]*)$", re.IGNORECASE)
-DRAFT_BACKUP_RE = re.compile(r"\.r\d+\.md$", re.IGNORECASE)
+import _common  # noqa: E402
 
 
-def _setup_stdout() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+def rel_str(path: Path) -> str:
+    try:
+        return str(path.relative_to(_common.ROOT)).replace("\\", "/")
+    except ValueError:
+        return str(path)
 
 
-def scene_sort_key(code: str) -> tuple[int, str]:
-    m = SCENE_CODE_RE.match(code.strip())
-    if m:
-        return (int(m.group(1)), m.group(2).lower())
-    return (999999, code.lower())
-
-
-def load_config() -> dict:
-    cfg = BIBLE / "project_config.json"
-    if cfg.exists():
-        try:
-            return json.loads(cfg.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {"lines": {}, "features": {"reveal_isolation": True}}
-
-
-def strip_comments(text: str) -> str:
-    return re.sub(r"<!--.*?-->", "", text, flags=re.S).strip()
-
-
-def read_clean(path: Path, fallback: str = "（文件尚未创建）") -> str:
+def read_wrapped(path: Path, fallback: str = "（文件尚未创建）") -> str:
     if not path.exists():
         return fallback
-    return strip_comments(path.read_text(encoding="utf-8"))
+    return _common.wrap_source(rel_str(path), path.read_text(encoding="utf-8"))
 
 
-def parse_scene(path: Path) -> tuple[dict[str, str], str]:
-    raw = path.read_text(encoding="utf-8")
-    m = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*\r?\n(.*)$", raw, flags=re.S)
-    meta: dict[str, str] = {}
-    body = raw
-    if m:
-        for line in m.group(1).splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                meta[k.strip()] = v.strip()
-        body = m.group(2)
-    return meta, strip_comments(body)
-
-
-def all_scenes() -> list[tuple[str, Path]]:
-    sdir = OUTLINE / "scenes"
-    if not sdir.exists():
-        return []
-    cards = [p for p in sdir.glob("S*.md") if SCENE_CODE_RE.match(p.stem)]
-    cards.sort(key=lambda p: scene_sort_key(p.stem))
-    return [(p.stem, p) for p in cards]
-
-
-def filter_table_by_scene_window(
-    text: str, current_code: str, keep_neighbors: bool = True, reveal_only: bool = False
-) -> str:
-    """
-    裁剪包含场次编号列的 Markdown 表格：
-    - reveal_only=True（用于人物揭示隔离）：仅保留解锁场次 <= current_code 的行；
-    - reveal_only=False（用于核心透镜矩阵）：只保留 current_code 及其紧邻前后 +/-1 序号的行，防剧透全盘反转。
-    """
-    cur_key = scene_sort_key(current_code)
-    out_lines: list[str] = []
-    in_table = False
-    has_scene_col = False
-
-    for line in text.splitlines():
-        s = line.strip()
-        if s.startswith("|"):
-            cells = [c.strip().strip("`") for c in s.strip("|").split("|")]
-            if not in_table:
-                in_table = True
-                has_scene_col = bool(cells and any(k in cells[0] for k in ("场次", "解锁")))
-                out_lines.append(line)
-                continue
-            if set(s.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
-                out_lines.append(line)
-                continue
-            if has_scene_col and cells:
-                m = re.search(r"(S\d+[a-zA-Z]*)", cells[0], re.IGNORECASE)
-                if m:
-                    row_key = scene_sort_key(m.group(1))
-                    if reveal_only:
-                        if row_key <= cur_key:
-                            out_lines.append(line)
-                        continue
-                    else:
-                        num_diff = abs(row_key[0] - cur_key[0])
-                        if (keep_neighbors and num_diff <= 1) or (not keep_neighbors and row_key == cur_key):
-                            out_lines.append(line)
-                        continue
-            out_lines.append(line)
-        else:
-            in_table = False
-            has_scene_col = False
-            out_lines.append(line)
-    return "\n".join(out_lines)
-
-
-def load_roster_appearances() -> dict[str, int]:
-    roster = BIBLE / "characters" / "_ROSTER.md"
-    counts: dict[str, int] = {}
-    if not roster.exists():
-        return counts
-    for line in roster.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if not s.startswith("|"):
-            continue
-        cells = [c.strip().strip("`") for c in s.strip("|").split("|")]
-        if len(cells) >= 6 and re.match(r"^[A-Za-z]+\d+$", cells[0]):
-            try:
-                counts[cells[0]] = int(re.sub(r"\D+", "", cells[5]) or "0")
-            except ValueError:
-                counts[cells[0]] = 0
-    return counts
+def extract_scene_thread_pins(meta: dict[str, str], card_body: str) -> set[str]:
+    """仅从 frontmatter 的 threads 及场景卡“信息隔离红线”之前的正文提取本场点名的 TH-XX。"""
+    pins: set[str] = set()
+    for tok in re.findall(r"TH-\d+[a-zA-Z]*", meta.get("threads", ""), re.I):
+        pins.add(tok.upper())
+    pre_redline = re.split(r"^##\s+.*信息隔离红线", card_body, maxsplit=1, flags=re.M)[0]
+    for tok in re.findall(r"TH-\d+[a-zA-Z]*", pre_redline, re.I):
+        pins.add(tok.upper())
+    return pins
 
 
 def load_filtered_characters(
     present_str: str, current_code: str, isolate_secrets: bool
 ) -> str:
-    codes = [c.strip() for c in re.split(r"[,，\s]+", present_str) if c.strip()]
+    codes = _common.split_codes(present_str)
     if not codes:
         return "（本场场景卡未列出特定角色代码）"
-    roster_cnt = load_roster_appearances()
-    cur_key = scene_sort_key(current_code)
+    cur_key = _common.scene_sort_key(current_code)
     blocks: list[str] = []
     for code in codes:
-        cpath = BIBLE / "characters" / f"{code}.md"
+        cpath = _common.BIBLE / "characters" / f"{code}.md"
+        app_n = _common.derived_appearances(code, before_scene=current_code)
         if not cpath.exists():
-            blocks.append(f"### {code}\n（尚未创建角色卡 `{cpath.name}`）")
+            blocks.append(f"### 角色档案：{code}（累计已完成出场 {app_n} 次）\n（尚未创建角色卡 `{cpath.name}`）")
             continue
-        raw = read_clean(cpath)
+        raw = _common.strip_comments(cpath.read_text(encoding="utf-8"))
         if isolate_secrets:
-            # 过滤“阶段秘密与真相隔离表”，仅保留解锁场次 <= current_code
-            raw = filter_table_by_scene_window(raw, current_code, keep_neighbors=False, reveal_only=True)
-            # 若人物首次出场晚于当前场次，附加警告
-            m_first = re.search(r"首次出场场次[^S]*(S\d+[a-zA-Z]*)", raw, re.IGNORECASE)
-            if m_first and scene_sort_key(m_first.group(1)) > cur_key:
-                raw = f"> ⚠️ 注意：该角色正式首次建立在 {m_first.group(1)}，本场若仅远观提及请勿提前揭晓全貌。\n\n" + raw
-        app_n = roster_cnt.get(code, 0)
+            raw = _common.drop_isolated_sections(raw)
+            raw = _common.filter_scene_tables(
+                raw,
+                current_code,
+                back=None,
+                forward=0,
+                redact_marker=_common.ISOLATE_MARK,
+                keep_unindexed=False,
+            )
+            m_first = re.search(r"首次出场场次[^S]*(S\d+[a-zA-Z]*)", raw, re.I)
+            if m_first and _common.scene_sort_key(m_first.group(1)) > cur_key:
+                raw = (
+                    f"> ⚠️ 注意：该角色正式首次建立在 {m_first.group(1)}，本场若仅远观提及请勿提前揭晓全貌。\n\n"
+                    + raw
+                )
         banner = ""
         if app_n >= 2:
             banner = (
-                f"> ⚠️ **【防标签复读隔离提示】** `{code}` 已在前文出场 **{app_n}** 次。"
+                f"> ⚠️ **【防标签复读隔离提示】** `{code}` 已在前文已完成场次中出场 **{app_n}** 次。"
                 f"初始外貌、穿着与固定随身品牌物已充分建立；除非本场涉及破损、更换或剧情需要，**禁止再次重复描写初始外貌标签**。\n\n"
             )
-        blocks.append(f"### 角色档案：{code}（累计出场 {app_n} 次）\n{banner}{raw}")
+        wrapped = _common.wrap_source(rel_str(cpath), raw, drop_isolated=False)
+        blocks.append(f"### 角色档案：{code}（累计已完成出场 {app_n} 次）\n{banner}{wrapped}")
     return "\n\n".join(blocks)
 
 
 def load_attached_sparks(spark_ids_str: str) -> str:
-    ids = [x.strip() for x in re.split(r"[,，\s]+", spark_ids_str) if x.strip()]
+    ids = _common.split_codes(spark_ids_str)
     if not ids:
         return ""
-    sp_path = BIBLE / "sparks_inbox.md"
+    sp_path = _common.BIBLE / "sparks_inbox.md"
     if not sp_path.exists():
         return ""
     matched_rows: list[str] = []
@@ -204,71 +105,134 @@ def load_attached_sparks(spark_ids_str: str) -> str:
         if not s.startswith("|"):
             continue
         for sid in ids:
-            if re.search(rf"\b{re.escape(sid)}\b", s):
+            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(sid)}(?![A-Za-z0-9_-])", s):
                 matched_rows.append(s)
                 break
     if not matched_rows:
         return ""
-    return (
-        "### 本场挂载灵感碎片（Sparks Inbox）\n"
-        "请将以下预先存入的画面/台词/微意象自然化入本场流动中，不要生硬打聚光灯：\n\n"
+    table = (
         "| ID | 提出阶段 | 原文碎片 / 意象 | 拟挂靠位置 | 影响等级 | 状态 |\n"
         "|---|---|---|---|---|---|\n"
         + "\n".join(matched_rows)
     )
+    return (
+        "### 本场挂载灵感碎片（Sparks Inbox）\n"
+        "请将以下预先存入的画面/台词/微意象自然化入本场流动中，不要生硬打聚光灯：\n\n"
+        + _common.wrap_source(rel_str(sp_path), table, drop_isolated=False, demote_by=0)
+    )
 
 
-def find_prev_same_line_tail(current_code: str, line_id: str, paras: int = 5) -> str:
-    cur_key = scene_sort_key(current_code)
+def find_prev_same_line_tail(current_code: str, line_id: str, paras: int = 2) -> str:
+    cur_key = _common.scene_sort_key(current_code)
     candidates: list[tuple[tuple[int, str], str, Path]] = []
-    if not DRAFTS.exists():
+    if not _common.DRAFTS.exists():
         return ""
-    for code, card_path in all_scenes():
-        if scene_sort_key(code) >= cur_key:
+    for code, _, c_meta in _common.iter_scene_cards():
+        if _common.scene_sort_key(code) >= cur_key:
             continue
-        c_meta, _ = parse_scene(card_path)
         if c_meta.get("line", "").strip() != line_id:
             continue
-        dpath = DRAFTS / f"{code}.md"
-        if dpath.exists():
-            candidates.append((scene_sort_key(code), code, dpath))
+        dpath = _common.DRAFTS / f"{code}.md"
+        if dpath.exists() and not _common.is_derivative(dpath):
+            candidates.append((_common.scene_sort_key(code), code, dpath))
     if not candidates:
         return ""
     _, prev_code, prev_path = candidates[-1]
-    body = strip_comments(prev_path.read_text(encoding="utf-8"))
+    body = _common.strip_frontmatter(_common.strip_comments(prev_path.read_text(encoding="utf-8"))).strip()
     blocks = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", body) if p.strip()]
     tail = blocks[-paras:] if len(blocks) > paras else blocks
-    return f"### 同线前一场（{prev_code}）末尾 {len(tail)} 段衔接参考\n\n" + "\n\n".join(tail)
+    if not tail:
+        return ""
+    return (
+        f"### 衔接参考（同线前一场 {prev_code} 末尾 {len(tail)} 段 — 只用于对齐事实和动作，不作为文风参照）\n\n"
+        + _common.wrap_source(rel_str(prev_path), "\n\n".join(tail), drop_isolated=False)
+    )
 
 
-def find_calibrations(line_id: str) -> str:
-    cdir = BIBLE / "calibration"
-    if not cdir.exists():
-        return "（尚未提供校准样本，建议先完成阶段 2 声线校准）"
-    files = sorted(cdir.glob(f"{line_id}_*.md"))
-    if not files:
-        files = [p for p in sorted(cdir.glob("*.md")) if p.name != "README.md"]
-    if not files:
-        return "（尚未提供校准样本，建议先完成阶段 2 声线校准）"
+def find_voice_anchors(line_id: str, current_code: str, cfg: dict) -> str:
+    """
+    文风锚点仅来自：
+    1. 本线校准样本（00_bible/calibration/{line_id}_*.md，严格排除 .ai.md 等衍生文件；不静默跨线借用）；
+    2. 本线最近一篇带 `voice_anchor: true` 的已写场次（人类亲改定调）。
+    """
+    cdir = _common.BIBLE / "calibration"
     parts: list[str] = []
-    for f in files[:2]:
-        parts.append(f"#### 校准样本：`{f.name}`\n\n{read_clean(f)}")
+
+    cal_files: list[Path] = []
+    used_fallback: str | None = None
+    if cdir.exists():
+        cal_files = [
+            p
+            for p in sorted(cdir.glob(f"{line_id}_*.md"))
+            if p.name != "README.md" and not _common.is_derivative(p)
+        ]
+        if not cal_files:
+            fb = cfg.get("lines", {}).get(line_id, {}).get("calibration_fallback")
+            if fb:
+                fb_files = [
+                    p
+                    for p in sorted(cdir.glob(f"{fb}_*.md"))
+                    if p.name != "README.md" and not _common.is_derivative(p)
+                ]
+                if fb_files:
+                    cal_files = fb_files
+                    used_fallback = str(fb)
+
+    if cal_files:
+        note = f"（显式回退借用 {used_fallback} 线校准样本）" if used_fallback else ""
+        for f in cal_files[:2]:
+            parts.append(
+                f"### 校准样本：`{f.name}`{note}\n\n"
+                + _common.wrap_source(rel_str(f), f.read_text(encoding="utf-8"))
+            )
+    else:
+        parts.append(
+            f"（本线 `{line_id}` 尚无校准样本，请先完成阶段 2 声线校准；"
+            "如需借用其他线样本，请在 `00_bible/project_config.json` 中显式配置 `calibration_fallback`）"
+        )
+
+    # 追加本线最近一篇人工批改标记为 voice_anchor: true 的场次
+    cur_key = _common.scene_sort_key(current_code)
+    anchor_candidates: list[tuple[tuple[int, str], str, Path]] = []
+    for code, _, meta in _common.iter_scene_cards():
+        if _common.scene_sort_key(code) >= cur_key:
+            continue
+        if meta.get("line", "").strip() != line_id:
+            continue
+        if meta.get("voice_anchor", "").strip().lower() != "true":
+            continue
+        dpath = _common.DRAFTS / f"{code}.md"
+        if dpath.exists() and not _common.is_derivative(dpath):
+            anchor_candidates.append((_common.scene_sort_key(code), code, dpath))
+
+    if anchor_candidates:
+        _, a_code, a_path = anchor_candidates[-1]
+        parts.append(
+            f"### 人工批改文风锚点（{a_code}，`voice_anchor: true`）\n\n"
+            + _common.wrap_source(rel_str(a_path), a_path.read_text(encoding="utf-8"))
+        )
+
     return "\n\n".join(parts)
 
 
 def get_recent_summaries(current_code: str, limit: int) -> str:
-    cur_key = scene_sort_key(current_code)
-    if not SUMMARIES.exists() or limit <= 0:
+    cur_key = _common.scene_sort_key(current_code)
+    if not _common.SUMMARIES.exists() or limit <= 0:
         return "（暂无前置摘要）"
     avail = [
         p
-        for p in sorted(SUMMARIES.glob("S*.md"), key=lambda x: scene_sort_key(x.stem))
-        if SCENE_CODE_RE.match(x.stem) and scene_sort_key(x.stem) < cur_key
+        for p in sorted(_common.SUMMARIES.glob("S*.md"), key=lambda x: _common.scene_sort_key(x.stem))
+        if _common.SCENE_CODE_RE.match(p.stem)
+        and not _common.is_derivative(p)
+        and _common.scene_sort_key(p.stem) < cur_key
     ]
     recent = avail[-limit:]
     if not recent:
         return "（这是前导首场或尚无前置摘要）"
-    return "\n\n".join(f"### {p.stem} 摘要\n{read_clean(p)}" for p in recent)
+    return "\n\n".join(
+        f"### {p.stem} 摘要\n\n{_common.wrap_source(rel_str(p), p.read_text(encoding='utf-8'))}"
+        for p in recent
+    )
 
 
 def get_mirror_block(scene_code: str) -> str:
@@ -280,27 +244,70 @@ def get_mirror_block(scene_code: str) -> str:
         return f"（无法生成镜面报告：{exc}）"
 
 
-def has_meaningful_body(md_path: Path) -> bool:
-    if not md_path.exists():
-        return False
-    txt = strip_comments(md_path.read_text(encoding="utf-8"))
-    lines = [
-        l.strip()
-        for l in txt.splitlines()
-        if l.strip() and not l.strip().startswith("#") and not l.strip().startswith(">")
-    ]
-    return bool(lines)
+def read_filtered_timeline(scene_code: str) -> str:
+    tpath = _common.OUTLINE / "world_timeline.md"
+    if not tpath.exists():
+        return "（尚未创建 `01_outline/world_timeline.md`）"
+    raw = _common.strip_comments(tpath.read_text(encoding="utf-8"))
+    raw = _common.drop_isolated_sections(raw)
+    filtered = _common.filter_scene_tables(
+        raw,
+        scene_code,
+        back=None,
+        forward=0,
+        redact_marker=_common.ISOLATE_MARK,
+        keep_unindexed=False,
+    )
+    return _common.wrap_source(rel_str(tpath), filtered, drop_isolated=False)
+
+
+def read_filtered_threads(scene_code: str, pin_ids: set[str]) -> str:
+    th_path = _common.OUTLINE / "threads.md"
+    if not th_path.exists():
+        return "（尚未创建 `01_outline/threads.md`）"
+    raw = _common.strip_comments(th_path.read_text(encoding="utf-8"))
+    raw = _common.drop_isolated_sections(raw)
+    filtered = _common.filter_scene_tables(
+        raw,
+        scene_code,
+        back=None,
+        forward=0,
+        redact_marker=_common.ISOLATE_MARK,
+        keep_unindexed=False,
+        pin_ids=pin_ids,
+    )
+    return _common.wrap_source(rel_str(th_path), filtered, drop_isolated=False)
+
+
+def read_filtered_lens(scene_code: str, mode: str) -> str:
+    lens_path = _common.BIBLE / "core_lens.md"
+    if not lens_path.exists() and (_common.BIBLE / "gaze_matrix.md").exists():
+        lens_path = _common.BIBLE / "gaze_matrix.md"
+    if not lens_path.exists():
+        return "（尚未创建核心叙事透镜文件）"
+    raw = _common.strip_comments(lens_path.read_text(encoding="utf-8"))
+    raw = _common.drop_isolated_sections(raw)
+    back = 1 if mode == "write" else 0
+    sliced = _common.filter_scene_tables(
+        raw,
+        scene_code,
+        back=back,
+        forward=0,
+        redact_marker=_common.ISOLATE_MARK,
+        keep_unindexed=False,
+    )
+    return _common.wrap_source(rel_str(lens_path), sliced, drop_isolated=False)
 
 
 def build_packet(
     scene_code: str, mode: str = "write", recent: int = 6, include_world: bool = True
 ) -> str:
-    cfg = load_config()
-    card_path = OUTLINE / "scenes" / f"{scene_code}.md"
+    cfg = _common.load_config()
+    card_path = _common.OUTLINE / "scenes" / f"{scene_code}.md"
     if not card_path.exists():
         raise FileNotFoundError(f"找不到场景卡：{card_path}")
 
-    meta, card_body = parse_scene(card_path)
+    meta, card_body = _common.parse_frontmatter(card_path)
     line_id = meta.get("line", "A") or "A"
     target_words = meta.get("target_words") or str(
         cfg.get("lines", {}).get(line_id, {}).get("target_words", 2200)
@@ -309,140 +316,144 @@ def build_packet(
         "voice_file", f"voices/voice_{line_id}.md"
     )
     isolate_secrets = bool(cfg.get("features", {}).get("reveal_isolation", True))
+    thread_pins = extract_scene_thread_pins(meta, card_body)
 
     sections: list[str] = []
     sections.append(
         f"# 上下文组装包：{scene_code}（模式：{mode} | 线别：{line_id} | 目标字数：约 {target_words} 字）\n"
-        f"> 生成源：由 `build_packet.py` 自动组装，已应用信息揭示隔离与规则三明治注入。"
+        "> 生成源：由 `build_packet.py` 自动组装，已启用 `写前隔离`、未来场次阻断与 `<source>` 结构隔离。"
     )
 
-    # 1. 顶部硬规则 & 人类改稿偏好
-    top_rules = [f"## 一、核心文风与硬规则（高权重置顶）\n\n{read_clean(BIBLE / 'style_rules.md')}"]
-    profile_path = BIBLE / "author_editing_profile.md"
-    if has_meaningful_body(profile_path):
-        top_rules.append(
-            f"### 人类作者改稿偏好画像（务必对齐）\n\n{read_clean(profile_path)}"
+    # 1. 顶部硬规则 & 条件注入人类改稿偏好画像
+    top_parts = [read_wrapped(_common.BIBLE / "style_rules.md")]
+    profile_path = _common.BIBLE / "author_editing_profile.md"
+    if profile_path.exists() and _common.has_meaningful_body(profile_path.read_text(encoding="utf-8")):
+        top_parts.append(
+            "### 人类作者改稿偏好画像（务必对齐）\n\n" + read_wrapped(profile_path)
         )
-    sections.append("\n\n".join(top_rules))
+    sections.append("## 一、核心文风与硬规则\n\n" + "\n\n".join(top_parts))
 
     # 2. 实时语料镜面预警
-    mirror = get_mirror_block(scene_code)
-    sections.append(f"## 二、语料库镜面指标与疲劳预警（Mirror）\n\n{mirror}")
+    sections.append(f"## 二、语料库镜面指标与疲劳预警（Mirror）\n\n{get_mirror_block(scene_code)}")
 
-    # 3. 故事前提与世界规则
+    # 3. 故事前提（剔除写前隔离终局章节）
+    sections.append(f"## 三、故事前提（已隔离终局章节）\n\n{read_wrapped(_common.BIBLE / 'premise.md')}")
+
+    # 4. 世界观、地理、时间线与专名规范
     if mode == "write":
-        sections.append(f"## 三、故事前提（Premise）\n\n{read_clean(BIBLE / 'premise.md')}")
+        world_blocks: list[str] = []
         if include_world:
-            sections.append(
-                f"## 四、世界观、地理与专名规范\n\n"
-                f"### 世界规则\n{read_clean(BIBLE / 'world.md')}\n\n"
-                f"### 空间地理\n{read_clean(BIBLE / 'geography.md')}\n\n"
-                f"### 术语与正写法\n{read_clean(BIBLE / 'glossary.md')}"
-            )
+            world_blocks.append(f"### 世界规则\n\n{read_wrapped(_common.BIBLE / 'world.md')}")
+            world_blocks.append(f"### 空间地理\n\n{read_wrapped(_common.BIBLE / 'geography.md')}")
+        world_blocks.append(f"### 世界时间线（仅含本场及之前）\n\n{read_filtered_timeline(scene_code)}")
+        world_blocks.append(f"### 术语与正写法\n\n{read_wrapped(_common.BIBLE / 'glossary.md')}")
+        sections.append("## 四、世界规则、地理、时间线与术语\n\n" + "\n\n".join(world_blocks))
     else:
-        sections.append(f"## 三、术语与正写法\n\n{read_clean(BIBLE / 'glossary.md')}")
+        review_world = [
+            f"### 空间地理\n\n{read_wrapped(_common.BIBLE / 'geography.md')}",
+            f"### 世界时间线（仅含本场及之前）\n\n{read_filtered_timeline(scene_code)}",
+            f"### 术语与正写法\n\n{read_wrapped(_common.BIBLE / 'glossary.md')}",
+        ]
+        sections.append("## 四、连续性基准（地理、时间线与术语）\n\n" + "\n\n".join(review_world))
 
-    # 4. 本线声线卡
-    sections.append(
-        f"## 本线声线规范（{line_id} 线）\n\n{read_clean(BIBLE / voice_rel)}"
-    )
+    # 5. 本线声线卡
+    sections.append(f"## 五、本线声线规范（{line_id} 线）\n\n{read_wrapped(_common.BIBLE / voice_rel)}")
 
-    # 5. 核心透镜切片（兼容 core_lens.md 与老命名 gaze_matrix.md）
-    lens_path = BIBLE / "core_lens.md"
-    if not lens_path.exists() and (BIBLE / "gaze_matrix.md").exists():
-        lens_path = BIBLE / "gaze_matrix.md"
-    lens_raw = read_clean(lens_path)
-    lens_sliced = filter_table_by_scene_window(
-        lens_raw, scene_code, keep_neighbors=(mode == "write"), reveal_only=False
-    )
-    sections.append(
-        f"## 核心叙事透镜（仅保留本场邻域防剧透）\n\n{lens_sliced}"
-    )
+    # 6. 核心叙事透镜（写作：前一场+本场；审稿：仅本场；绝不含未来场次）
+    lens_label = "仅保留前一场与本场" if mode == "write" else "仅保留本场"
+    sections.append(f"## 六、核心叙事透镜（{lens_label}，严禁未来剧透）\n\n{read_filtered_lens(scene_code, mode)}")
 
-    # 6. 渐进式人物曝光卡
+    # 7. 渐进式人物曝光卡
     char_block = load_filtered_characters(
         meta.get("characters_present", ""), scene_code, isolate_secrets=isolate_secrets
     )
-    sections.append(f"## 人物档案与隔离状态\n\n{char_block}")
+    sections.append(f"## 七、人物档案与隔离状态\n\n{char_block}")
 
-    # 7. 动态账本、线索与摘要
+    # 8. 动态账本、伏笔与前序摘要
+    prev_tail = find_prev_same_line_tail(scene_code, line_id, paras=2)
     if mode == "write":
-        sections.append(
-            f"## 实时账本、近期摘要与伏笔状态\n\n"
-            f"### 动态状态账本（Hot/Cold Ledger）\n{read_clean(STATE / 'ledger.md')}\n\n"
-            f"### 已用比喻与意象记录（防自我抄袭）\n{read_clean(STATE / 'motifs_used.md')}\n\n"
-            f"### 线索账本（Threads）\n{read_clean(OUTLINE / 'threads.md')}\n\n"
-            f"### 前序近期摘要（近 {recent} 场）\n{get_recent_summaries(scene_code, recent)}"
-        )
+        state_parts = [
+            f"### 动态状态账本（Hot/Cold Ledger）\n\n{read_wrapped(_common.STATE / 'ledger.md')}",
+            f"### 已用比喻与意象记录\n\n{read_wrapped(_common.STATE / 'motifs_used.md')}",
+            f"### 线索账本（已按场次过滤并隔离回收方式）\n\n{read_filtered_threads(scene_code, thread_pins)}",
+            f"### 前序近期摘要（近 {recent} 场）\n\n{get_recent_summaries(scene_code, recent)}",
+        ]
+        if prev_tail:
+            state_parts.append(prev_tail)
+        sections.append("## 八、实时账本、伏笔、摘要与衔接尾段\n\n" + "\n\n".join(state_parts))
     else:
-        sections.append(
-            f"## 实时账本与线索校对（Continuity Reference）\n\n"
-            f"{read_clean(STATE / 'ledger.md')}\n\n{read_clean(OUTLINE / 'threads.md')}"
-        )
+        review_state = [
+            f"### 动态状态账本（Hot/Cold Ledger）\n\n{read_wrapped(_common.STATE / 'ledger.md')}",
+            f"### 线索账本（已按场次过滤并隔离回收方式）\n\n{read_filtered_threads(scene_code, thread_pins)}",
+            f"### 前序近期摘要（近 2 场）\n\n{get_recent_summaries(scene_code, 2)}",
+        ]
+        if prev_tail:
+            review_state.append(prev_tail)
+        sections.append("## 八、连续性状态核对（账本、伏笔、近 2 场摘要与前场衔接）\n\n" + "\n\n".join(review_state))
 
-    # 8. 本场场景卡 + 挂载灵感
+    # 9. 本场场景卡 + 挂载灵感（写模式）
     meta_dump = "\n".join(f"- **{k}**: {v}" for k, v in meta.items())
-    sparks_block = load_attached_sparks(meta.get("spark_ids", ""))
-    scene_sec = f"## 本场场景卡（{scene_code}）\n\n{meta_dump}\n\n{card_body}"
-    if sparks_block:
-        scene_sec += f"\n\n{sparks_block}"
+    wrapped_card = _common.wrap_source(rel_str(card_path), card_body, drop_isolated=True)
+    scene_sec = f"## 九、本场场景卡（{scene_code}）\n\n{meta_dump}\n\n{wrapped_card}"
+    if mode == "write":
+        sparks_block = load_attached_sparks(meta.get("spark_ids", ""))
+        if sparks_block:
+            scene_sec += f"\n\n{sparks_block}"
     sections.append(scene_sec)
 
-    # 9. 分模式载荷：写作包给双锚点；审稿包给当前正稿
+    # 10. 模式专属载荷
     if mode == "write":
-        cal_text = find_calibrations(line_id)
-        prev_tail = find_prev_same_line_tail(scene_code, line_id, paras=5)
-        anchors = f"## 质感双锚点（只学呼吸与节奏，严禁复抄原文）\n\n{cal_text}"
-        if prev_tail:
-            anchors += f"\n\n{prev_tail}"
-        sections.append(anchors)
-
         sections.append(
-            "## 【底部规则重申（Anti-Lost-in-the-Middle）】\n"
-            f"1. 本场字数控制在 **{target_words} 字左右**；心理深度严守 `style_rules.md` 锁定模式。\n"
-            "2. 已出场 >=2 次的人物严禁复述初次外貌/品牌标签。\n"
-            "3. **防套路结尾**：绝不收在“把东西放回原处/转身离开/主题抒情升华”，请停在具体物理断面或暗流压力上。\n"
-            "4. 若本场无任何新鲜比喻且叙事需要，可恰当放入 1–2 个锋利而不矫情的原创比喻。\n"
-            f"5. 输出纯净正文至 `03_drafts/{scene_code}.md`，不要附带大纲摘要或 AI 说明文字。"
+            "## 十、文风质感锚点（仅取本线校准稿与人工批改标记场次，严禁照抄原文）\n\n"
+            + find_voice_anchors(line_id, scene_code, cfg)
+        )
+        sections.append(
+            "## 十一、底部规则重申\n"
+            f"1. 本场篇幅控制在 **{target_words} 字左右**，输出纯净小说正文至 `03_drafts/{scene_code}.md`。\n"
+            "2. 严格遵守 `style_rules.md` 锁定的心理呈现模式与本线声线边界。\n"
+            "3. 参照上方镜面报告中的近期场尾分布，避免连续两场落入同类结尾形态。"
         )
     else:
-        draft_path = DRAFTS / f"{scene_code}.md"
-        draft_txt = (
-            draft_path.read_text(encoding="utf-8").strip()
-            if draft_path.exists()
-            else f"（警告：尚未找到 `{draft_path.relative_to(ROOT)}`）"
-        )
-        sections.append(f"## 待审查正文草稿（{scene_code}.md）\n\n{draft_txt}")
+        draft_path = _common.DRAFTS / f"{scene_code}.md"
+        if draft_path.exists():
+            draft_wrapped = _common.wrap_source(
+                rel_str(draft_path),
+                draft_path.read_text(encoding="utf-8"),
+                drop_isolated=False,
+            )
+        else:
+            draft_wrapped = f"（警告：尚未找到 `{rel_str(draft_path)}`）"
+        sections.append(f"## 十、待审查正文草稿（{scene_code}.md）\n\n{draft_wrapped}")
 
     return "\n\n---\n\n".join(sections) + "\n"
 
 
 def main() -> int:
-    _setup_stdout()
+    _common.setup_stdout()
     ap = argparse.ArgumentParser(description="Build clean context packet for a novel scene.")
     ap.add_argument("scene", help="Scene code, e.g. S01 or S12a")
     ap.add_argument("--mode", choices=("write", "review"), default="write")
-    ap.add_argument("--recent", type=int, default=6, help="Number of recent summaries")
-    ap.add_argument("--no-world", action="store_true", help="Omit world/geography files")
-    ap.add_argument(
-        "--v2",
-        action="store_true",
-        help="Accepted for compatibility; v2 progressive exposure & dual anchors are always active.",
-    )
+    ap.add_argument("--recent", type=int, default=6, help="Number of recent summaries for write mode")
+    ap.add_argument("--no-world", action="store_true", help="Omit world.md and geography.md in write mode")
+    ap.add_argument("--v2", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--out", help="Custom output markdown path")
     args = ap.parse_args()
 
-    packet_txt = build_packet(
-        args.scene,
-        mode=args.mode,
-        recent=args.recent,
-        include_world=not args.no_world,
-    )
-    PACKETS.mkdir(parents=True, exist_ok=True)
-    out_path = Path(args.out) if args.out else PACKETS / f"{args.scene}_{args.mode}.md"
+    try:
+        packet_txt = build_packet(
+            args.scene,
+            mode=args.mode,
+            recent=args.recent,
+            include_world=not args.no_world,
+        )
+    except FileNotFoundError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 3
+
+    _common.PACKETS.mkdir(parents=True, exist_ok=True)
+    out_path = Path(args.out) if args.out else _common.PACKETS / f"{args.scene}_{args.mode}.md"
     out_path.write_text(packet_txt, encoding="utf-8")
-    rel = str(out_path.relative_to(ROOT)).replace("\\", "/") if out_path.is_relative_to(ROOT) else str(out_path)
-    print(f"已组装上下文包：{rel}（约 {len(packet_txt):,} 字符）")
+    print(f"已组装上下文包：{rel_str(out_path)}（约 {len(packet_txt):,} 字符）")
     return 0
 
 

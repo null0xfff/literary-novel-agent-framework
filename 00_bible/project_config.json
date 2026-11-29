@@ -4,6 +4,8 @@
   "genre": "literary_fiction",
   "target_total_words": 60000,
   "year": "2026",
+  "calibration_scenes": [],
+  "calibration_approved": false,
   "lines": {
     "A": {
       "name": "主视角线（待定）",
