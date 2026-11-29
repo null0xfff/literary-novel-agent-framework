@@ -1,0 +1,48 @@
+{
+  "title": "【待定书名】",
+  "english_subtitle": "UNTITLED NOVELLA",
+  "genre": "literary_fiction",
+  "target_total_words": 60000,
+  "year": "2026",
+  "lines": {
+    "A": {
+      "name": "主视角线（待定）",
+      "voice_file": "voices/voice_A.md",
+      "target_words": 2200,
+      "pov": "A01"
+    }
+  },
+  "parts": [
+    {
+      "key": "part1",
+      "part_num": "第一部",
+      "title": "【待定部名】",
+      "accent": "#6D899C",
+      "scene_start": 1,
+      "scene_end": 10,
+      "range_label": "一 — 十",
+      "has_part_page": true
+    }
+  ],
+  "epilogue": {
+    "enabled": false,
+    "scene_code": "S31",
+    "title": "尾声",
+    "subtitle": "【待定】",
+    "accent": "#5E6872"
+  },
+  "core_lens_name": "核心叙事透镜",
+  "cover_palette": {
+    "sky_top": "#85A7BC",
+    "sky_mid": "#B0C9D9",
+    "sky_low": "#DCE6EC",
+    "paper": "#F4F1EA",
+    "dark_top": "#20252C",
+    "dark_bottom": "#14181D",
+    "accent_glow": "#F7FAFC"
+  },
+  "features": {
+    "reveal_isolation": true,
+    "intensity_lead_gate": true
+  }
+}

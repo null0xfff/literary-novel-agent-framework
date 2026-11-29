@@ -1,0 +1,44 @@
+{
+  "tracked_phrases": [],
+  "tracked_patterns_regex": [],
+  "hard_forbidden_patterns": [
+    {
+      "id": "template_placeholder",
+      "pattern": "【(?:待定|TODO|暂定)",
+      "message": "正文中残留未填写的模板占位符"
+    },
+    {
+      "id": "straight_double_quote",
+      "pattern": "\"",
+      "message": "正文中出现英文直双引号 '\"'，请统一改为中文全角引号"
+    }
+  ],
+  "line_forbidden_patterns": {},
+  "simile_regex": "(?:像(?!(?:是?要|平时|往常|以前|原来|这样|那样|刚才|今天|昨晚|谁|什么|自己|别人))|仿佛|似[的地]|宛如|如同)",
+  "closing_buckets": [
+    {
+      "label": "放回/收拢动作",
+      "pattern": "(?:放回|塞回|扣回|推回|收回|收拢|合上|揣回)"
+    },
+    {
+      "label": "走开/离去动作",
+      "pattern": "(?:走去|走过去|走回|走下来|下去|转身|离开|走开)"
+    },
+    {
+      "label": "睡眠/闭眼/躺下",
+      "pattern": "(?:睡着了?|睡了|躺下|闭上眼|合眼)"
+    },
+    {
+      "label": "停留/静止/继续",
+      "pattern": "(?:站着没动|没动|坐下来|停在那里|继续|一动也没)"
+    }
+  ],
+  "opening_stereotype_patterns": {},
+  "rhythm_gate": {
+    "sent_len_drift_max": 8.0,
+    "min_short_sent_pct_long_line": 8.0,
+    "consecutive_closing_repeat_window": 2,
+    "consecutive_simile_drought_max": 4,
+    "consecutive_opening_stereotype_max": 3
+  }
+}

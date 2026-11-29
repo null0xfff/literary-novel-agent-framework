@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Generated context packets & transient build artifacts
+07_packets/*.md
+!07_packets/.gitkeep
+
+# Compiled book deliverables (keep project config & markdown drafts tracked)
+dist/
+output/
+*.pdf
+*.epub
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
